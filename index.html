@@ -561,9 +561,14 @@
             <h3>Board Exam Simulator</h3>
             <p class="subtitle">Balanced stratified sampling across decks. Diagnostic runs do not alter your Mistake Bank.</p>
           </div>
-          <button class="btn" type="button" onclick="launchComprehensiveBoardExam()">
-            🎓 Full Comprehensive Board Exam (All Subjects)
-          </button>
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <button class="btn btn-secondary" type="button" id="btn-refresh-board-stats" onclick="recalculateBoardExamStats(this)">
+              🔄 Refresh Stats
+            </button>
+            <button class="btn" type="button" onclick="launchComprehensiveBoardExam()">
+              🎓 Full Comprehensive Board Exam (All Subjects)
+            </button>
+          </div>
         </div>
 
         <!-- Global Board Exam KPI Strip -->

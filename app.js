@@ -3697,20 +3697,33 @@ async function pullCloudDataToLocalStorage() {
       isActive: d.is_active !== false,
     }));
 
-    const normalizedRecords = cloudRecords.map((r) => ({
-      id: r.id,
-      title: r.title,
-      date: r.date,
-      score: r.score,
-      percentage: r.percentage,
-      mode: r.mode || "device",
-      mistakesCount: r.mistakes_count ?? 0,
-      mistakenIndices: r.mistaken_indices || [],
-      flaggedIndices: r.flagged_indices || [],
-      questions: r.questions || [],
-      userAnswers: r.user_answers || {},
-      isBoardExam: /board exam/i.test(r.title || ""),
-    }));
+    const normalizedRecords = cloudRecords.map((r) => {
+      const title = r.title || "";
+      const isBoardExam = /board exam/i.test(title);
+      const isComp = /comprehensive board exam/i.test(title);
+      const inferredSubject = isComp
+        ? "All Subjects"
+        : isBoardExam
+        ? title.replace(/\s*\(pen & paper\)/i, "").replace(/\s*[—\-]\s*board exam.*/i, "").trim()
+        : undefined;
+
+      return {
+        id: r.id,
+        title: r.title,
+        date: r.date,
+        score: r.score,
+        percentage: r.percentage,
+        mode: r.mode || "device",
+        mistakesCount: r.mistakes_count ?? 0,
+        mistakenIndices: r.mistaken_indices || [],
+        flaggedIndices: r.flagged_indices || [],
+        questions: r.questions || [],
+        userAnswers: r.user_answers || {},
+        isBoardExam,
+        boardExamScope: isBoardExam ? (isComp ? "comprehensive" : "subject") : null,
+        ...(inferredSubject ? { subject: inferredSubject } : {}),
+      };
+    });
 
     const localDecks = JSON.parse(localStorage.getItem("quizzes") || "[]");
     const localRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
@@ -4177,6 +4190,69 @@ function parseRecordPct(rec) {
     }
   }
   return isNaN(pct) ? 0 : Math.round(pct);
+}
+
+function recalculateBoardExamStats(btnEl = null) {
+  try {
+    const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+    let patched = false;
+
+    records.forEach((r) => {
+      const title = r.title || "";
+      if (r.isBoardExam === true || /board exam/i.test(title)) {
+        if (!r.isBoardExam) {
+          r.isBoardExam = true;
+          patched = true;
+        }
+        if (/comprehensive board exam/i.test(title)) {
+          if (r.boardExamScope !== "comprehensive") {
+            r.boardExamScope = "comprehensive";
+            patched = true;
+          }
+          if (!r.subject) {
+            r.subject = "All Subjects";
+            patched = true;
+          }
+        } else {
+          if (!r.boardExamScope) {
+            r.boardExamScope = "subject";
+            patched = true;
+          }
+          if (!r.subject || r.subject === "General") {
+            const extracted = title
+              .replace(/\s*\(pen & paper\)/i, "")
+              .replace(/\s*[—\-]\s*board exam.*/i, "")
+              .trim();
+            if (extracted) {
+              r.subject = extracted;
+              patched = true;
+            }
+          }
+        }
+      }
+    });
+
+    if (patched) {
+      localStorage.setItem("quiz_records", JSON.stringify(records));
+      currentRecordsCache = records;
+    }
+
+    renderBoardExamView();
+    updateDashboardMetrics();
+
+    if (btnEl) {
+      const origHtml = btnEl.innerHTML;
+      btnEl.disabled = true;
+      btnEl.innerHTML = `✓ Stats Updated`;
+      setTimeout(() => {
+        btnEl.innerHTML = origHtml;
+        btnEl.disabled = false;
+      }, 1400);
+    }
+  } catch (err) {
+    console.error("Board Exam stats refresh failed:", err);
+    alert("Failed to refresh stats: " + err.message);
+  }
 }
 
 function renderBoardExamView() {
