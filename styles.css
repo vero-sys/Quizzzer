@@ -539,7 +539,6 @@ aside h2 {
   transform: rotate(-90deg);
 }
 
-/* Linear-Style 42px Tinted Icon Square */
 .deck-icon-tile {
   width: 42px;
   height: 42px;
@@ -694,7 +693,6 @@ aside h2 {
   flex-shrink: 0;
 }
 
-/* Dynamically Colored Start Button */
 .btn-start-quiz {
   background-color: var(--subj-accent, var(--primary)) !important;
   border-color: var(--subj-accent, var(--primary)) !important;
@@ -1278,7 +1276,7 @@ select {
 }
 
 /* ==========================================================================
-   10. ATTEMPT REVIEW & DEEP-DIVE CARDS
+   10. ATTEMPT REVIEW, RECHECK GRADE TOGGLE & DEEP-DIVE CARDS
    ========================================================================== */
 
 .review-card-key-control {
@@ -1311,11 +1309,53 @@ select {
   border-radius: 16px;
   padding: 22px;
   margin-bottom: 16px;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
 }
 
 .review-item-card.is-correct { border-color: #bfdbfe; }
 .review-item-card.is-wrong { border-color: #fecaca; }
 .review-item-card.is-flagged { border-color: #fde68a; background: #fffdf7; }
+
+.review-card-top-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.btn-recheck-grade-toggle {
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 0.76rem;
+  font-weight: 800;
+  cursor: pointer;
+  border: 1.5px solid var(--border-subtle);
+  background: var(--surface-alt);
+  color: var(--text-header);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.btn-recheck-grade-toggle:hover {
+  transform: translateY(-1px);
+  border-color: var(--primary-light);
+}
+
+.btn-recheck-grade-toggle.is-marked-wrong {
+  background: var(--red-bg);
+  border-color: #fca5a5;
+  color: var(--red);
+}
+
+.btn-recheck-grade-toggle.is-marked-correct {
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #15803d;
+}
 
 .review-item-badge {
   display: inline-block;
@@ -1323,7 +1363,6 @@ select {
   font-weight: 800;
   padding: 3px 10px;
   border-radius: var(--radius-pill);
-  margin-bottom: 10px;
 }
 
 .badge-wrong { background: var(--red-bg); color: var(--red); }

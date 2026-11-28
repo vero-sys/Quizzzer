@@ -112,7 +112,7 @@
       </button>
 
       <div class="sidebar-version-tag" style="margin-top: auto; text-align: center; padding: 12px 0 4px; font-size: 0.72rem; color: var(--text-muted); opacity: 0.75;">
-        v2.3.0 &bull; Local-First
+        v2.4.0 &bull; Local-First
       </div>
 
       <input type="file" id="backup-file-input" accept=".json" style="display: none;" onchange="handleBackupFileSelect(event)" />
@@ -348,7 +348,7 @@
                 <th onclick="sortRecordsBy('accuracy')" style="cursor: pointer; user-select: none;">
                   Accuracy <span id="sort-icon-accuracy" style="font-size: 0.75rem; opacity: 0.6;">⇅</span>
                 </th>
-                <th style="width: 90px; text-align: center;">Action</th>
+                <th style="width: 150px; text-align: center;">Action</th>
               </tr>
             </thead>
             <tbody id="records-table-body"></tbody>
@@ -514,11 +514,24 @@
             <h3 id="review-panel-title">Attempt Review</h3>
             <p class="subtitle" id="review-panel-subtitle">Review questions and rationales.</p>
           </div>
-          <button class="btn btn-secondary" onclick="switchView('records')">← Back to Records</button>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-secondary" id="btn-review-retake-exact" onclick="retakeCurrentReviewRecord()" style="display: none;">
+              🔄 Retake Exact Exam
+            </button>
+            <button type="button" class="btn" id="btn-review-recheck-modal" onclick="openRecheckRecordModal(currentActiveAttemptRecord?.id)">
+              ✏️ Recheck / Grade Grid
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-review-back" onclick="returnFromAttemptReview()">← Back</button>
+          </div>
         </div>
 
-        <div id="review-score-banner" style="background: var(--surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: 18px 24px; margin-bottom: 20px; font-weight: 800; font-size: 1.05rem;">
-          Score: <span id="review-score-text"></span> &bull; Accuracy: <span id="review-accuracy-text"></span>
+        <div id="review-score-banner" style="background: var(--surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: 18px 24px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div style="font-weight: 800; font-size: 1.05rem;">
+            Score: <span id="review-score-text" style="color: var(--primary);"></span> &bull; Accuracy: <span id="review-accuracy-text" style="color: var(--primary);"></span>
+          </div>
+          <span id="review-recheck-hint" style="font-size: 0.8rem; font-weight: 600; color: var(--text-muted);">
+            Tip: Toggle any item below between Correct &amp; Mistake to re-grade this attempt live.
+          </span>
         </div>
 
         <div class="attempt-review-filter-pills" style="display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap;">
@@ -571,7 +584,7 @@
           <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;">
             <div>
               <h4 style="font-size: 1.1rem; font-weight: 800; color: var(--text-header);">Board Exam Historical Takes</h4>
-              <p class="subtitle" style="font-size: 0.82rem;">Click any Board Exam attempt to inspect full item-by-item rationales.</p>
+              <p class="subtitle" style="font-size: 0.82rem;">Click any row to review keys &amp; toggle grades, or click <strong>Recheck</strong> to grade a Pen &amp; Paper sheet.</p>
             </div>
             <select id="board-exam-history-filter" style="width: auto; min-width: 190px; padding: 8px 14px; font-size: 0.84rem;" onchange="renderBoardExamHistoryTable()">
               <option value="all">All Board Exams</option>
@@ -587,7 +600,7 @@
                   <th>Score</th>
                   <th>Accuracy</th>
                   <th>Format</th>
-                  <th style="width: 90px; text-align: center;">Action</th>
+                  <th style="width: 210px; text-align: center;">Action</th>
                 </tr>
               </thead>
               <tbody id="board-exam-history-body"></tbody>
@@ -837,18 +850,18 @@
     </div>
   </div>
 
-  <!-- Modal 7: Pen & Paper Checklist -->
+  <!-- Modal 7: Pen & Paper Checklist (New Attempt + Recheck Existing Attempt) -->
   <div id="paper-score-modal" class="modal-overlay">
     <div class="modal-content" style="max-width: 540px;">
-      <h4 style="text-align: center; margin-bottom: 4px;">Log Mistakes</h4>
-      <p class="subtitle" style="text-align: center; margin-bottom: 16px;">Tap the items you got wrong.</p>
+      <h4 id="paper-modal-title" style="text-align: center; margin-bottom: 4px;">Log Mistakes</h4>
+      <p id="paper-modal-subtitle" class="subtitle" style="text-align: center; margin-bottom: 16px;">Tap the items you got wrong.</p>
       <div id="paper-mistake-summary" style="text-align: center; font-weight: 700; padding: 8px; background: var(--accent-mint); color: var(--primary); border-radius: var(--radius-pill); margin-bottom: 14px;">
         Score: 0 / 0 &bull; Mistakes: 0
       </div>
       <div id="paper-items-grid"></div>
-      <div style="display: flex; justify-content: space-between; margin-top: 20px;">
-        <button class="btn btn-secondary" onclick="skipPaperScoreLogging()">Skip</button>
-        <button class="btn" onclick="confirmPaperScoreLogging()">Save Record</button>
+      <div style="display: flex; justify-content: space-between; margin-top: 20px; gap: 10px;">
+        <button id="paper-modal-secondary-btn" class="btn btn-secondary" onclick="skipPaperScoreLogging()">Skip</button>
+        <button id="paper-modal-primary-btn" class="btn" onclick="confirmPaperScoreLogging()">Save Record</button>
       </div>
     </div>
   </div>

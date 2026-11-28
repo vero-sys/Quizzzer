@@ -30,6 +30,8 @@ let userAnswers = {};
 let visitedQuestions = new Set();
 let flaggedQuestions = new Set();
 let selectedPaperMistakes = new Set();
+let pendingRecheckRecordId = null;
+let previousViewBeforeReview = "records";
 let currentSummaryReviewItems = [];
 let isQuizShuffleEnabled = false;
 let isWeakSpotsDrillActive = false;
@@ -1805,13 +1807,9 @@ async function submitQuizAttempt() {
 }
 
 /* --------------------------------------------------------------------------
-   10. PEN & PAPER MODE HANDLERS
+   10. PEN & PAPER MODE & RECHECK / RE-GRADE HANDLERS
    -------------------------------------------------------------------------- */
-function openPaperScoreModal() {
-  if (!activeQuizInstance) return;
-  const total = activeQuizInstance.questions.length;
-  selectedPaperMistakes.clear();
-
+function renderPaperChecklistGrid(total, preselectedSet = new Set()) {
   const container = document.getElementById("paper-items-grid");
   if (!container) return;
   container.innerHTML = "";
@@ -1830,7 +1828,7 @@ function openPaperScoreModal() {
       const qNum = currentItemIdx + 1;
 
       const itemCard = document.createElement("div");
-      itemCard.className = "mistake-check-item";
+      itemCard.className = "mistake-check-item" + (preselectedSet.has(qIndex) ? " is-wrong" : "");
       itemCard.id = `paper-item-${qIndex}`;
       itemCard.innerHTML = `<span>Item ${qNum}</span><div class="mistake-box"></div>`;
       itemCard.onclick = () => togglePaperMistake(qIndex);
@@ -1839,8 +1837,75 @@ function openPaperScoreModal() {
     }
     container.appendChild(colDiv);
   }
+}
 
+function openPaperScoreModal() {
+  if (!activeQuizInstance) return;
+  pendingRecheckRecordId = null;
+
+  const total = activeQuizInstance.questions.length;
+  selectedPaperMistakes.clear();
+
+  const titleEl = document.getElementById("paper-modal-title");
+  const subEl = document.getElementById("paper-modal-subtitle");
+  const secBtn = document.getElementById("paper-modal-secondary-btn");
+  const priBtn = document.getElementById("paper-modal-primary-btn");
+
+  if (titleEl) titleEl.innerText = "Log Mistakes";
+  if (subEl) subEl.innerText = "Tap the items you got wrong (or save now and Recheck anytime in Review).";
+  if (secBtn) {
+    secBtn.innerText = "Skip";
+    secBtn.onclick = () => skipPaperScoreLogging();
+  }
+  if (priBtn) {
+    priBtn.innerText = "Save Record";
+    priBtn.onclick = () => confirmPaperScoreLogging();
+  }
+
+  renderPaperChecklistGrid(total, selectedPaperMistakes);
   updatePaperMistakeSummary(total);
+
+  const modal = document.getElementById("paper-score-modal");
+  if (modal) {
+    modal.style.display = "flex";
+    modal.style.zIndex = "99999";
+  }
+}
+
+function openRecheckRecordModal(recordId) {
+  if (!recordId) return;
+  const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const record = records.find((r) => r.id === recordId);
+  if (!record || !Array.isArray(record.questions) || record.questions.length === 0) {
+    alert("Question list not available for rechecking this record.");
+    return;
+  }
+
+  pendingRecheckRecordId = recordId;
+  const total = record.questions.length;
+  selectedPaperMistakes = new Set(
+    (record.mistakenIndices || record.mistaken_indices || []).map((n) => Number(n))
+  );
+
+  const titleEl = document.getElementById("paper-modal-title");
+  const subEl = document.getElementById("paper-modal-subtitle");
+  const secBtn = document.getElementById("paper-modal-secondary-btn");
+  const priBtn = document.getElementById("paper-modal-primary-btn");
+
+  if (titleEl) titleEl.innerText = `Recheck Score: ${record.title}`;
+  if (subEl) subEl.innerText = "Tap every item number you missed on your sheet to update the saved score.";
+  if (secBtn) {
+    secBtn.innerText = "Cancel";
+    secBtn.onclick = () => closePaperScoreModal();
+  }
+  if (priBtn) {
+    priBtn.innerText = "Update Score";
+    priBtn.onclick = () => confirmRecheckRecordUpdate();
+  }
+
+  renderPaperChecklistGrid(total, selectedPaperMistakes);
+  updatePaperMistakeSummary(total);
+
   const modal = document.getElementById("paper-score-modal");
   if (modal) {
     modal.style.display = "flex";
@@ -1857,7 +1922,15 @@ function togglePaperMistake(index) {
     selectedPaperMistakes.add(index);
     if (itemEl) itemEl.classList.add("is-wrong");
   }
-  const total = activeQuizInstance ? activeQuizInstance.questions.length : 0;
+
+  let total = 0;
+  if (pendingRecheckRecordId) {
+    const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+    const rec = records.find((r) => r.id === pendingRecheckRecordId);
+    total = rec && rec.questions ? rec.questions.length : 0;
+  } else if (activeQuizInstance) {
+    total = activeQuizInstance.questions.length;
+  }
   updatePaperMistakeSummary(total);
 }
 
@@ -1868,6 +1941,170 @@ function updatePaperMistakeSummary(total) {
   const score = total - mistakes;
   const percentage = total > 0 ? Math.round((score / total) * 100) : 0;
   summaryEl.innerHTML = `Score: <strong>${score} / ${total} (${percentage}%)</strong> &bull; Mistakes: <strong>${mistakes}</strong>`;
+}
+
+function applyMistakesToRecordObject(record, mistakesSet) {
+  const total = Array.isArray(record.questions) ? record.questions.length : 0;
+  const sortedMistakes = Array.from(mistakesSet)
+    .map((n) => Number(n))
+    .filter((n) => n >= 0 && n < total)
+    .sort((a, b) => a - b);
+
+  const mistakesCount = sortedMistakes.length;
+  const score = Math.max(0, total - mistakesCount);
+  const pct = total > 0 ? Math.round((score / total) * 100) : 0;
+
+  const updatedAnswers = { ...(record.userAnswers || {}) };
+  record.questions.forEach((q, idx) => {
+    if (mistakesSet.has(idx)) {
+      updatedAnswers[idx] = "__WRONG__";
+    } else if (!updatedAnswers[idx] || updatedAnswers[idx] === "__WRONG__") {
+      updatedAnswers[idx] = q.answer ? q.answer.toLowerCase() : "correct";
+    }
+  });
+
+  record.score = `${score} / ${total}`;
+  record.percentage = `${pct}%`;
+  record.mistakesCount = mistakesCount;
+  record.mistakenIndices = sortedMistakes;
+  record.userAnswers = updatedAnswers;
+  return record;
+}
+
+async function confirmRecheckRecordUpdate() {
+  if (!pendingRecheckRecordId) return;
+  const targetId = pendingRecheckRecordId;
+
+  const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const idx = records.findIndex((r) => r.id === targetId);
+  if (idx === -1) {
+    closePaperScoreModal();
+    return;
+  }
+
+  const updated = applyMistakesToRecordObject(records[idx], selectedPaperMistakes);
+  records[idx] = updated;
+  localStorage.setItem("quiz_records", JSON.stringify(records));
+  currentRecordsCache = records;
+
+  pendingRecheckRecordId = null;
+  closePaperScoreModal();
+
+  await renderRecordsTable();
+  if (document.getElementById("view-board-exam")?.classList.contains("active")) {
+    renderBoardExamView();
+  }
+  updateDashboardMetrics();
+
+  // If currently viewing this record in deep-dive review, refresh review screen live
+  if (
+    document.getElementById("view-review")?.classList.contains("active") &&
+    currentActiveAttemptRecord?.id === targetId
+  ) {
+    openFullAttemptReview(targetId, previousViewBeforeReview);
+  }
+}
+
+function toggleReviewItemGrade(questionIdx) {
+  if (!currentActiveAttemptRecord || !Array.isArray(currentActiveAttemptRecord.questions)) return;
+
+  const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const recIdx = records.findIndex((r) => r.id === currentActiveAttemptRecord.id);
+  const targetRecord = recIdx !== -1 ? records[recIdx] : currentActiveAttemptRecord;
+
+  const isPaperMode = targetRecord.mode === "paper";
+  const mistakesSet = new Set();
+
+  targetRecord.questions.forEach((q, idx) => {
+    let wasCorrect = false;
+    if (isPaperMode) {
+      const isMistake = targetRecord.mistakenIndices
+        ? targetRecord.mistakenIndices.includes(idx)
+        : targetRecord.userAnswers && targetRecord.userAnswers[idx] === "__WRONG__";
+      wasCorrect = !isMistake;
+    } else {
+      const userChoice =
+        targetRecord.userAnswers && targetRecord.userAnswers[idx]
+          ? String(targetRecord.userAnswers[idx]).toLowerCase()
+          : null;
+      wasCorrect = !!(userChoice && q.answer && userChoice === q.answer.toLowerCase());
+    }
+    if (!wasCorrect) mistakesSet.add(idx);
+  });
+
+  // Flip the clicked question's grade
+  if (mistakesSet.has(questionIdx)) {
+    mistakesSet.delete(questionIdx);
+  } else {
+    mistakesSet.add(questionIdx);
+  }
+
+  // If an on-device item is manually toggled, switch to paper-style override grading so custom toggles persist cleanly
+  if (!isPaperMode) {
+    targetRecord.mode = "paper";
+  }
+
+  applyMistakesToRecordObject(targetRecord, mistakesSet);
+
+  if (recIdx !== -1) {
+    records[recIdx] = targetRecord;
+    localStorage.setItem("quiz_records", JSON.stringify(records));
+    currentRecordsCache = records;
+  }
+  currentActiveAttemptRecord = targetRecord;
+
+  // Refresh review banner, pill counts, cards, and tables
+  document.getElementById("review-score-text").innerText = targetRecord.score;
+  document.getElementById("review-accuracy-text").innerText = targetRecord.percentage;
+
+  const total = targetRecord.questions.length;
+  const mistakesCount = targetRecord.mistakesCount;
+  const correctCount = total - mistakesCount;
+
+  const setEl = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.innerText = val;
+  };
+  setEl("review-count-all", total);
+  setEl("review-count-correct", correctCount);
+  setEl("review-count-mistakes", mistakesCount);
+
+  renderAttemptReviewCards();
+  updateRecordFilterCounts(currentRecordsCache);
+  renderFilteredRecordsRows();
+  updateDashboardMetrics();
+}
+
+function retakeCurrentReviewRecord() {
+  const record = currentActiveAttemptRecord;
+  if (!record || !Array.isArray(record.questions) || record.questions.length === 0) {
+    alert("Cannot retake: Question data is unavailable for this record.");
+    return;
+  }
+
+  const clonedQuestions = JSON.parse(JSON.stringify(record.questions));
+  const exactInstance = {
+    id: record.deckId || "retake_" + Date.now(),
+    title: record.title.replace(/\s*\(Pen & Paper\)/i, ""),
+    subject: record.subject || "General",
+    colorAccent: getSubjectColor(record.subject || "General"),
+    totalQuestions: clonedQuestions.length,
+    questions: clonedQuestions,
+    isBoardExam: !!record.isBoardExam,
+    boardExamScope: record.boardExamScope || null,
+  };
+
+  isWeakSpotsDrillActive = false;
+  pendingQuizForMode = exactInstance;
+
+  configureAndOpenModeModal({
+    modalTitle: `🔄 Retake Exact Exam`,
+    modalSubtitle: `Re-run the exact same ${clonedQuestions.length}-question set.`,
+    totalAvailable: clonedQuestions.length,
+    defaultCount: clonedQuestions.length,
+    shuffleDefault: false,
+    samplingNote: "Using the exact preserved questions from this recorded attempt.",
+  });
 }
 
 async function confirmPaperScoreLogging() {
@@ -1910,6 +2147,7 @@ async function confirmPaperScoreLogging() {
 }
 
 function closePaperScoreModal() {
+  pendingRecheckRecordId = null;
   const modal = document.getElementById("paper-score-modal");
   if (modal) modal.style.display = "none";
 }
@@ -2089,7 +2327,7 @@ function renderSummaryReviewItems(items) {
   });
 }
 
-function openFullAttemptReview(recordId) {
+function openFullAttemptReview(recordId, returnView = "records") {
   const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
   const record = records.find((r) => r.id === recordId);
   if (!record || !record.questions) {
@@ -2097,11 +2335,23 @@ function openFullAttemptReview(recordId) {
     return;
   }
 
+  previousViewBeforeReview = returnView || (record.isBoardExam ? "board-exam" : "records");
   currentActiveAttemptRecord = record;
+
   document.getElementById("review-panel-title").innerText = `Review: ${record.title}`;
   document.getElementById("review-panel-subtitle").innerText = `Attempted on ${record.date}`;
   document.getElementById("review-score-text").innerText = record.score;
   document.getElementById("review-accuracy-text").innerText = record.percentage;
+
+  const backBtn = document.getElementById("btn-review-back");
+  if (backBtn) {
+    backBtn.innerText = previousViewBeforeReview === "board-exam" ? "← Back to Board Exam" : "← Back to Records";
+  }
+
+  const retakeBtn = document.getElementById("btn-review-retake-exact");
+  if (retakeBtn) {
+    retakeBtn.style.display = record.isBoardExam || /board exam/i.test(record.title || "") ? "inline-flex" : "none";
+  }
 
   const isPaperMode = record.mode === "paper";
   const total = record.questions.length;
@@ -2135,6 +2385,10 @@ function openFullAttemptReview(recordId) {
 
   filterAttemptReview("all");
   switchView("review");
+}
+
+function returnFromAttemptReview() {
+  switchView(previousViewBeforeReview || "records");
 }
 
 function filterAttemptReview(filterType) {
@@ -2217,10 +2471,17 @@ function renderAttemptReviewCards() {
       badgesHtml += ` <span class="review-item-badge" style="background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-subtle);">📚 ${escapeHtml(q.sourceDeckTitle)}</span>`;
     }
 
+    const gradeToggleBtnHtml = isCorrect
+      ? `<button type="button" class="btn-recheck-grade-toggle is-marked-wrong" onclick="toggleReviewItemGrade(${idx})" title="Mark this item as a mistake">✕ Mark Mistake</button>`
+      : `<button type="button" class="btn-recheck-grade-toggle is-marked-correct" onclick="toggleReviewItemGrade(${idx})" title="Mark this item as correct">✓ Mark Correct</button>`;
+
     const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
 
     card.innerHTML = `
-      <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">${badgesHtml}</div>
+      <div class="review-card-top-row">
+        <div style="display: flex; gap: 6px; flex-wrap: wrap;">${badgesHtml}</div>
+        ${gradeToggleBtnHtml}
+      </div>
       <div style="font-weight: 800; font-size: 1rem; margin-bottom: 8px;">${idx + 1}. ${escapeHtml(rawPrompt)}</div>
       <div class="review-options-list">${optionsHtml}</div>
       ${q.explanation ? `<div class="explanation-callout" style="margin-top: 10px;"><strong>Rationale:</strong> ${q.explanation}</div>` : ""}
@@ -2475,7 +2736,7 @@ function renderFilteredRecordsRows() {
     const row = document.createElement("tr");
     row.onclick = (e) => {
       if (e.target.closest("button")) return;
-      openFullAttemptReview(recordId);
+      openFullAttemptReview(recordId, "records");
     };
 
     const modeBadge = r.mode === "paper"
@@ -2490,8 +2751,9 @@ function renderFilteredRecordsRows() {
       <td>${escapeHtml(r.date)}</td>
       <td>${escapeHtml(r.score)}</td>
       <td><span style="color: var(--primary); font-weight: 800;">${escapeHtml(r.percentage)}</span></td>
-      <td style="text-align: center;">
-        <button class="btn btn-danger" style="padding: 5px 12px; font-size: 0.8rem; white-space: nowrap;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
+      <td style="text-align: center; white-space: nowrap;">
+        <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" type="button" onclick="openRecheckRecordModal('${recordId}')" title="Recheck / Grade Score">Recheck</button>
+        <button class="btn btn-danger" style="padding: 5px 10px; font-size: 0.78rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
       </td>
     `;
     tbody.appendChild(row);
@@ -3007,7 +3269,7 @@ function exportDataBackup() {
     const backupMetadata = {
       backup_summary: {
         app_name: "QuizHub",
-        version: "2.3",
+        version: "2.4",
         created_date: formattedDate,
         created_time: formattedTime,
         created_timestamp_iso: now.toISOString(),
@@ -3697,7 +3959,7 @@ function buildReportCardHTML(stats, includeHeader = false) {
   const historyRowsHTML = stats.history
     .map(
       (h, i) => `
-      <tr style="cursor: pointer;" onclick="closeDeckReportModal(); closeAllTestsAnalyticsModal(); openFullAttemptReview('${h.id}')">
+      <tr style="cursor: pointer;" onclick="closeDeckReportModal(); closeAllTestsAnalyticsModal(); openFullAttemptReview('${h.id}', 'records')">
         <td>#${stats.history.length - i}</td>
         <td>${escapeHtml(h.date)}</td>
         <td><strong>${escapeHtml(h.score)}</strong></td>
@@ -4140,14 +4402,15 @@ function renderBoardExamHistoryTable() {
       const pct = parseRecordPct(r);
       const modeLabel = r.mode === "paper" ? "Pen & Paper" : "On Device";
       return `
-        <tr onclick="if(!event.target.closest('button')) openFullAttemptReview('${recordId}')">
+        <tr onclick="if(!event.target.closest('button')) openFullAttemptReview('${recordId}', 'board-exam')">
           <td><strong>${escapeHtml(r.title)}</strong></td>
           <td>${escapeHtml(r.date)}</td>
           <td>${escapeHtml(r.score)}</td>
           <td><span style="color: var(--primary); font-weight: 800;">${pct}%</span></td>
           <td>${modeLabel}</td>
-          <td style="text-align: center;">
-            <button class="btn btn-danger" style="padding: 5px 12px; font-size: 0.8rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
+          <td style="text-align: center; white-space: nowrap;">
+            <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" type="button" onclick="openRecheckRecordModal('${recordId}')" title="Recheck / Grade Score">✏️ Recheck</button>
+            <button class="btn btn-danger" style="padding: 5px 10px; font-size: 0.78rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
           </td>
         </tr>
       `;
