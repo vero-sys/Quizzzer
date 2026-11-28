@@ -80,13 +80,17 @@ function switchView(viewName) {
   if (targetPanel) targetPanel.classList.add("active");
 
   const navButton = Array.from(document.querySelectorAll(".nav-btn")).find((btn) =>
-    btn.getAttribute("onclick")?.includes(viewName)
+    btn.getAttribute("onclick")?.includes(`'${viewName}'`)
   );
   if (navButton) navButton.classList.add("active");
 
   const topBar = document.querySelector(".top-action-bar");
   if (topBar) {
     topBar.classList.toggle("is-not-take", viewName !== "take");
+  }
+
+  if (viewName === "board-exam") {
+    renderBoardExamView();
   }
 
   closeSidebar();
@@ -362,11 +366,11 @@ function getMistakeBank() {
     bank = {};
   }
 
-  // Auto-backfill from historical quiz_records if the bank is currently empty
   if (Object.keys(bank).length === 0) {
     try {
       const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
       records.forEach((rec) => {
+        if (rec.isBoardExam) return;
         if (!rec.questions || !Array.isArray(rec.mistakenIndices)) return;
         rec.mistakenIndices.forEach((idx) => {
           const q = rec.questions[idx];
@@ -479,7 +483,7 @@ function renderWeakSpotsBanner() {
 }
 
 function recalculateMistakeBankFromRecords() {
-  if (!confirm("This will rebuild your Mistake Bank exclusively from your current saved Attempt Records.\n\nContinue?")) {
+  if (!confirm("This will rebuild your Mistake Bank exclusively from your regular saved Attempt Records (excluding Board Exams).\n\nContinue?")) {
     return;
   }
 
@@ -490,6 +494,7 @@ function recalculateMistakeBankFromRecords() {
     const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
 
     records.forEach((rec) => {
+      if (rec.isBoardExam) return;
       if (!rec.questions || !Array.isArray(rec.mistakenIndices)) return;
 
       rec.mistakenIndices.forEach((idx) => {
@@ -549,32 +554,14 @@ function launchWeakSpotsDrill() {
 
   isWeakSpotsDrillActive = true;
   pendingQuizForMode = syntheticQuiz;
-
-  const total = syntheticQuestions.length;
-  const modal = document.getElementById("quiz-mode-modal");
-  const input = document.getElementById("mode-item-count-input");
-  const slider = document.getElementById("mode-item-range-slider");
-  const totalHint = document.getElementById("mode-total-hint");
-  const maxLabel = document.getElementById("slider-max-label");
-
-  if (input && slider) {
-    input.min = 1;
-    input.max = total;
-    input.value = total;
-    slider.min = 1;
-    slider.max = total;
-    slider.value = total;
-    if (totalHint) totalHint.innerText = `/ ${total} items`;
-    if (maxLabel) maxLabel.innerText = `${total} items (All)`;
-  }
-
-  isQuizShuffleEnabled = true;
-  const shuffleBtn = document.getElementById("btn-toggle-shuffle");
-  const shuffleLabel = document.getElementById("shuffle-btn-text");
-  if (shuffleBtn) shuffleBtn.classList.add("selected");
-  if (shuffleLabel) shuffleLabel.innerText = "Question Order: Shuffled 🔀";
-
-  modal ? (modal.style.display = "flex") : startQuizSession(syntheticQuiz, "device");
+  configureAndOpenModeModal({
+    modalTitle: "Weak Spots Drill Format",
+    modalSubtitle: "Master your tracked mistakes on screen or on paper.",
+    totalAvailable: syntheticQuestions.length,
+    defaultCount: syntheticQuestions.length,
+    shuffleDefault: true,
+    samplingNote: "",
+  });
 }
 
 /* --------------------------------------------------------------------------
@@ -602,7 +589,6 @@ function saveSubjectColorsMap(map) {
 }
 
 function getSubjectColor(subjectName, deckColorAccent = null) {
-  // 1. If the deck itself has a saved colorAccent, prioritize it
   if (deckColorAccent && /^#[0-9A-F]{6}$/i.test(deckColorAccent)) {
     return deckColorAccent;
   }
@@ -610,19 +596,17 @@ function getSubjectColor(subjectName, deckColorAccent = null) {
   const map = getSubjectColorsMap();
   const normalizedKey = (subjectName || "General").trim().toLowerCase();
 
-  // 2. Direct exact match
   if (map[normalizedKey]) {
     return map[normalizedKey];
   }
 
-  // 3. Fallback fuzzy match (handles trailing spaces or minor typos)
   for (const savedSubject of Object.keys(map)) {
     if (savedSubject.includes(normalizedKey) || normalizedKey.includes(savedSubject)) {
       return map[savedSubject];
     }
   }
 
-  return "#2563eb"; // Final fallback
+  return "#2563eb";
 }
 
 async function renderQuizList() {
@@ -636,6 +620,9 @@ async function renderQuizList() {
   populateUploadSubjectDatalist();
   updateDashboardMetrics();
   renderWeakSpotsBanner();
+  if (document.getElementById("view-board-exam")?.classList.contains("active")) {
+    renderBoardExamView();
+  }
   container.innerHTML = "";
 
   if (cachedDecks.length === 0) {
@@ -663,7 +650,7 @@ async function renderQuizList() {
 
     frame.innerHTML = `
       <div class="subject-frame-header">
-        <div style="display: flex; align-items: center; gap: 10px;" onclick="toggleSubjectCollapse('${safeSubjId}')">
+        <div style="display: flex; align-items: center; gap: 10px; min-width: 0;" onclick="toggleSubjectCollapse('${safeSubjId}')">
           <span class="subject-badge">
             <span class="subject-color-indicator"></span>
             📁 ${escapeHtml(subjectName)}
@@ -671,6 +658,10 @@ async function renderQuizList() {
         </div>
 
         <div class="subject-header-actions" style="display: flex; align-items: center; gap: 8px;">
+          <button type="button" class="btn-subject-board-exam" onclick="event.stopPropagation(); launchSubjectBoardExam('${encodeURIComponent(subjectName)}')" title="Take balanced Board Exam across all decks in ${escapeHtml(subjectName)}">
+            <span>🎓 Board Exam</span>
+          </button>
+
           <button type="button" class="btn-subject-theme" onclick="event.stopPropagation(); openSubjectColorModal('${encodeURIComponent(subjectName)}')">
             <span>🎨 Color</span>
           </button>
@@ -722,10 +713,18 @@ async function renderQuizList() {
 
         <div class="quiz-card-actions">
           <button class="btn btn-start-quiz" type="button" onclick="launchQuizById('${quiz.id}')">Start Quiz</button>
+          <button class="btn-deck-report" type="button" onclick="openDeckReportModal('${quiz.id}')" title="View Deck Report & Statistics" aria-label="View Deck Report">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="20" x2="18" y2="10"></line>
+              <line x1="12" y1="20" x2="12" y2="4"></line>
+              <line x1="6" y1="20" x2="6" y2="14"></line>
+            </svg>
+          </button>
           
           <div class="card-menu-container">
             <button class="menu-trigger-btn" type="button" onclick="toggleCardMenu(event, '${quiz.id}')" title="More options" aria-label="More options">&#8942;</button>
             <div class="card-menu-dropdown" id="card-menu-${quiz.id}">
+              <button type="button" onclick="openDeckReportModal('${quiz.id}')">📊 Report Data</button>
               <button class="btn-menu-rename" type="button" onclick="openRenameModal('${quiz.id}', '${encodeURIComponent(quiz.title)}')">✏️ Rename</button>
               <button class="btn-menu-rename" type="button" onclick="openCategorizeModal('${quiz.id}')">📁 Change Subject</button>
               <button type="button" onclick="exportQuizDeckToPDF('${quiz.id}')">📄 Export as PDF</button>
@@ -1137,7 +1136,198 @@ async function saveDeckColorModal() {
 }
 
 /* --------------------------------------------------------------------------
-   8. QUIZ EXECUTION ENGINE & FLOATING QUESTION MATRIX
+   8. BALANCED BOARD EXAM SAMPLING & LAUNCHERS
+   -------------------------------------------------------------------------- */
+function sampleBalancedQuestionsFromDecks(decks, targetCount) {
+  const activeDecks = (decks || []).filter(
+    (d) => Array.isArray(d.questions) && d.questions.length > 0
+  );
+  if (activeDecks.length === 0) return [];
+
+  const pools = activeDecks.map((deck) => {
+    const shuffled = shuffleArray(deck.questions).map((q) => ({
+      ...q,
+      sourceDeckId: deck.id,
+      sourceDeckTitle: deck.title || "Untitled Deck",
+      sourceSubject: deck.subject || "General",
+    }));
+    return {
+      deck,
+      items: shuffled,
+      picked: [],
+    };
+  });
+
+  const totalAvailable = pools.reduce((acc, p) => acc + p.items.length, 0);
+  const clampedTarget = Math.max(1, Math.min(targetCount, totalAvailable));
+
+  const orderedPools = shuffleArray(pools);
+  let remainingNeeded = clampedTarget;
+
+  while (remainingNeeded > 0) {
+    const eligible = orderedPools.filter((p) => p.items.length > 0);
+    if (eligible.length === 0) break;
+
+    const baseShare = Math.floor(remainingNeeded / eligible.length);
+    let remainder = remainingNeeded % eligible.length;
+
+    for (const bucket of eligible) {
+      if (remainingNeeded <= 0) break;
+      const quota = baseShare + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder--;
+
+      const take = Math.min(quota, bucket.items.length);
+      if (take > 0) {
+        bucket.picked.push(...bucket.items.splice(0, take));
+        remainingNeeded -= take;
+      }
+    }
+  }
+
+  const combined = orderedPools.flatMap((p) => p.picked);
+  return isQuizShuffleEnabled ? shuffleArray(combined) : combined;
+}
+
+function configureAndOpenModeModal({
+  modalTitle = "Select Test Format",
+  modalSubtitle = "How would you like to take this quiz?",
+  totalAvailable = 1,
+  defaultCount = 1,
+  shuffleDefault = false,
+  samplingNote = "",
+}) {
+  const modal = document.getElementById("quiz-mode-modal");
+  const titleEl = document.getElementById("quiz-mode-modal-title");
+  const subEl = document.getElementById("quiz-mode-modal-subtitle");
+  const input = document.getElementById("mode-item-count-input");
+  const slider = document.getElementById("mode-item-range-slider");
+  const totalHint = document.getElementById("mode-total-hint");
+  const noteEl = document.getElementById("mode-sampling-note");
+
+  if (titleEl) titleEl.innerText = modalTitle;
+  if (subEl) subEl.innerText = modalSubtitle;
+
+  const safeMax = Math.max(1, totalAvailable);
+  const safeDefault = Math.max(1, Math.min(defaultCount, safeMax));
+
+  if (input && slider) {
+    input.min = 1;
+    input.max = safeMax;
+    input.value = safeDefault;
+    slider.min = 1;
+    slider.max = safeMax;
+    slider.value = safeDefault;
+    if (totalHint) totalHint.innerText = `(of ${safeMax} available)`;
+  }
+
+  if (noteEl) {
+    if (samplingNote) {
+      noteEl.innerText = samplingNote;
+      noteEl.style.display = "block";
+    } else {
+      noteEl.innerText = "";
+      noteEl.style.display = "none";
+    }
+  }
+
+  isQuizShuffleEnabled = !!shuffleDefault;
+  const shuffleBtn = document.getElementById("btn-toggle-shuffle");
+  const shuffleLabel = document.getElementById("shuffle-btn-text");
+  if (shuffleBtn) shuffleBtn.classList.toggle("selected", isQuizShuffleEnabled);
+  if (shuffleLabel) {
+    shuffleLabel.innerText = isQuizShuffleEnabled
+      ? "Question Order: Shuffled 🔀"
+      : "Question Order: Normal";
+  }
+
+  if (modal) {
+    modal.style.display = "flex";
+  } else if (pendingQuizForMode) {
+    selectQuizMode("device");
+  }
+}
+
+function launchSubjectBoardExam(encodedSubjectName) {
+  const subjectName = decodeURIComponent(encodedSubjectName);
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const subjectDecks = stored.filter(
+    (d) =>
+      d.isActive !== false &&
+      (d.subject || "General").trim().toLowerCase() === subjectName.trim().toLowerCase() &&
+      Array.isArray(d.questions) &&
+      d.questions.length > 0
+  );
+
+  if (subjectDecks.length === 0) {
+    alert(`No active questions available under "${subjectName}".`);
+    return;
+  }
+
+  const totalPool = subjectDecks.reduce((acc, d) => acc + d.questions.length, 0);
+  const subjectColor = getSubjectColor(subjectName);
+
+  isWeakSpotsDrillActive = false;
+  pendingQuizForMode = {
+    id: `board_exam_subj_${subjectName.trim().toLowerCase().replace(/\s+/g, "_")}`,
+    title: `${subjectName} — Board Exam`,
+    subject: subjectName,
+    colorAccent: subjectColor,
+    totalQuestions: totalPool,
+    questions: [],
+    isBoardExam: true,
+    boardExamScope: "subject",
+    sourceDecks: subjectDecks,
+  };
+
+  configureAndOpenModeModal({
+    modalTitle: `🎓 ${subjectName} — Board Exam`,
+    modalSubtitle: "Balanced stratified sampling across all decks in this subject.",
+    totalAvailable: totalPool,
+    defaultCount: Math.min(totalPool, 50),
+    shuffleDefault: true,
+    samplingNote: `Balanced pool across ${subjectDecks.length} deck${subjectDecks.length > 1 ? "s" : ""} (${totalPool} total items). Mistakes will NOT enter Mistake Bank.`,
+  });
+}
+
+function launchComprehensiveBoardExam() {
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const activeDecks = stored.filter(
+    (d) => d.isActive !== false && Array.isArray(d.questions) && d.questions.length > 0
+  );
+
+  if (activeDecks.length === 0) {
+    alert("No active decks with questions found in your library.");
+    return;
+  }
+
+  const uniqueSubjects = Array.from(new Set(activeDecks.map((d) => d.subject || "General")));
+  const totalPool = activeDecks.reduce((acc, d) => acc + d.questions.length, 0);
+
+  isWeakSpotsDrillActive = false;
+  pendingQuizForMode = {
+    id: "board_exam_comprehensive_all",
+    title: "Comprehensive Board Exam (All Subjects)",
+    subject: "All Subjects",
+    colorAccent: "#1e3a8a",
+    totalQuestions: totalPool,
+    questions: [],
+    isBoardExam: true,
+    boardExamScope: "comprehensive",
+    sourceDecks: activeDecks,
+  };
+
+  configureAndOpenModeModal({
+    modalTitle: "🎓 Comprehensive Board Exam",
+    modalSubtitle: "Balanced cross-subject simulation across every active deck in your library.",
+    totalAvailable: totalPool,
+    defaultCount: Math.min(totalPool, 100),
+    shuffleDefault: true,
+    samplingNote: `Balanced across ${uniqueSubjects.length} subject${uniqueSubjects.length > 1 ? "s" : ""} and ${activeDecks.length} deck${activeDecks.length > 1 ? "s" : ""} (${totalPool} total items).`,
+  });
+}
+
+/* --------------------------------------------------------------------------
+   9. QUIZ EXECUTION ENGINE & FLOATING QUESTION MATRIX
    -------------------------------------------------------------------------- */
 function launchQuizById(quizId) {
   const quiz = (cachedDecks || []).find((q) => q.id === quizId);
@@ -1149,35 +1339,14 @@ function launchQuizById(quizId) {
   isWeakSpotsDrillActive = false;
   pendingQuizForMode = JSON.parse(JSON.stringify(quiz));
 
-  const total = quiz.questions.length;
-  const modal = document.getElementById("quiz-mode-modal");
-  const input = document.getElementById("mode-item-count-input");
-  const slider = document.getElementById("mode-item-range-slider");
-  const totalHint = document.getElementById("mode-total-hint");
-  const maxLabel = document.getElementById("slider-max-label");
-
-  if (input && slider) {
-    input.min = 1;
-    input.max = total;
-    input.value = total;
-    slider.min = 1;
-    slider.max = total;
-    slider.value = total;
-    if (totalHint) totalHint.innerText = `/ ${total} items`;
-    if (maxLabel) maxLabel.innerText = `${total} items (All)`;
-  }
-
-  isQuizShuffleEnabled = false;
-  const shuffleBtn = document.getElementById("btn-toggle-shuffle");
-  const shuffleLabel = document.getElementById("shuffle-btn-text");
-  if (shuffleBtn) shuffleBtn.classList.remove("selected");
-  if (shuffleLabel) shuffleLabel.innerText = "Question Order: Normal";
-
-  if (modal) {
-    modal.style.display = "flex";
-  } else {
-    startQuizSession(pendingQuizForMode, "device");
-  }
+  configureAndOpenModeModal({
+    modalTitle: "Select Test Format",
+    modalSubtitle: "How would you like to take this quiz?",
+    totalAvailable: quiz.questions.length,
+    defaultCount: quiz.questions.length,
+    shuffleDefault: false,
+    samplingNote: "",
+  });
 }
 
 function syncSliderFromInput(val) {
@@ -1221,30 +1390,38 @@ function selectQuizMode(mode) {
   currentQuizMode = mode;
   const targetQuiz = pendingQuizForMode;
   const input = document.getElementById("mode-item-count-input");
-  let limit = targetQuiz ? targetQuiz.questions.length : 1;
+  const maxAvail = targetQuiz ? targetQuiz.totalQuestions || targetQuiz.questions.length : 1;
+  let limit = maxAvail;
 
   if (input && targetQuiz) {
     const parsed = parseInt(input.value, 10);
-    if (!isNaN(parsed) && parsed >= 1 && parsed <= targetQuiz.questions.length) {
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= maxAvail) {
       limit = parsed;
     }
   }
 
   closeQuizModeModal();
-  if (targetQuiz) {
-    let chosenQuestions = targetQuiz.questions.slice(0, limit);
+  if (!targetQuiz) return;
+
+  let chosenQuestions = [];
+  if (targetQuiz.isBoardExam && Array.isArray(targetQuiz.sourceDecks)) {
+    chosenQuestions = sampleBalancedQuestionsFromDecks(targetQuiz.sourceDecks, limit);
+  } else {
+    chosenQuestions = targetQuiz.questions.slice(0, limit);
     if (isQuizShuffleEnabled) {
       chosenQuestions = shuffleArray(chosenQuestions);
     }
-
-    const limitedInstance = {
-      ...targetQuiz,
-      totalQuestions: limit,
-      questions: chosenQuestions,
-    };
-    switchView("take");
-    startQuizSession(limitedInstance, mode);
   }
+
+  const limitedInstance = {
+    ...targetQuiz,
+    totalQuestions: chosenQuestions.length,
+    questions: chosenQuestions,
+  };
+  delete limitedInstance.sourceDecks;
+
+  switchView("take");
+  startQuizSession(limitedInstance, mode);
 }
 
 function closeQuizModeModal() {
@@ -1262,10 +1439,7 @@ function startQuizSession(quiz, mode = "device") {
   visitedQuestions.clear();
   userAnswers = {};
 
-  // 🔗 RESOLVE ACCENT: Check deck accent first, then subject map
   const activeColor = getSubjectColor(quiz.subject || "General", quiz.colorAccent);
-  
-  // Apply globally to documentElement, body, and runner
   document.documentElement.style.setProperty("--subj-accent", activeColor);
   document.body.style.setProperty("--subj-accent", activeColor);
 
@@ -1335,31 +1509,34 @@ function renderActiveQuestion() {
 
   visitedQuestions.add(currentQuestionIdx);
 
-  // 0. Resolve Subject / Deck Accent Color
   const activeColor = getSubjectColor(
     activeQuizInstance.subject || "General",
     activeQuizInstance.colorAccent
   );
 
-  // 1. Update Header & Matrix Counters
   const counterLabel = document.getElementById("q-counter-label");
   if (counterLabel) counterLabel.innerText = `Question ${currentQuestionIdx + 1} of ${total}`;
 
   const navCounter = document.getElementById("runner-matrix-counter");
   if (navCounter) navCounter.innerText = `${currentQuestionIdx + 1} / ${total}`;
 
-  // 2. Update Question Text (Clean numbering)
   const qTextEl = document.getElementById("quiz-question-text");
   if (qTextEl) {
     const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
-    qTextEl.innerText = `${currentQuestionIdx + 1}. ${rawPrompt}`;
+    if (activeQuizInstance.isBoardExam && q.sourceDeckTitle) {
+      const scopeTag =
+        activeQuizInstance.boardExamScope === "comprehensive" && q.sourceSubject
+          ? `${escapeHtml(q.sourceSubject)} • ${escapeHtml(q.sourceDeckTitle)}`
+          : escapeHtml(q.sourceDeckTitle);
+      qTextEl.innerHTML = `<div class="quiz-source-deck-chip">📚 ${scopeTag}</div><div>${currentQuestionIdx + 1}. ${escapeHtml(rawPrompt)}</div>`;
+    } else {
+      qTextEl.innerText = `${currentQuestionIdx + 1}. ${rawPrompt}`;
+    }
   }
 
-  // 3. Hide rationale callout when moving between questions
   const expBox = document.getElementById("active-explanation");
   if (expBox) expBox.style.display = "none";
 
-  // 4. Render Pill Option Rows (A., B., C., D.) with Theme Colors
   const container = document.getElementById("quiz-options-container");
   if (container) {
     container.innerHTML = "";
@@ -1372,7 +1549,6 @@ function renderActiveQuestion() {
       const optionRow = document.createElement("div");
       optionRow.className = "quiz-option-pill" + (isSelected ? " selected" : "");
 
-      // Apply dynamic colors directly so theme overrides static fallbacks
       if (isSelected) {
         optionRow.style.setProperty("border-color", activeColor, "important");
         optionRow.style.setProperty(
@@ -1396,16 +1572,13 @@ function renderActiveQuestion() {
     });
   }
 
-  // 5. Update Segmented Progress Bar
   renderSegmentedProgressBar();
 
-  // 6. Update Prev & Anchored Next Buttons
   const prevBtn = document.getElementById("btn-runner-prev");
   if (prevBtn) prevBtn.disabled = currentQuestionIdx === 0;
 
   const nextBtn = document.getElementById("btn-runner-next");
   if (nextBtn) {
-    // Force the dynamic theme color onto the anchored Next button
     nextBtn.style.setProperty("background-color", activeColor, "important");
     nextBtn.style.setProperty("border-color", activeColor, "important");
     nextBtn.style.setProperty(
@@ -1423,7 +1596,6 @@ function renderActiveQuestion() {
     }
   }
 
-  // 7. Update Flag Button UI
   updateFlagButtonUI();
 }
 
@@ -1515,6 +1687,7 @@ function exitQuizRunner() {
 }
 
 function finishAndReturnToLibrary() {
+  const wasBoardExam = !!activeQuizInstance?.isBoardExam;
   document.querySelector(".app-container")?.classList.remove("quiz-focus-mode");
   document.documentElement.style.removeProperty("--subj-accent");
 
@@ -1529,6 +1702,10 @@ function finishAndReturnToLibrary() {
   closeQuestionMatrix();
   activeQuizInstance = null;
   updateDashboardMetrics();
+
+  if (wasBoardExam) {
+    switchView("board-exam");
+  }
 }
 
 async function submitQuizAttempt() {
@@ -1543,7 +1720,8 @@ async function submitQuizAttempt() {
   let score = 0;
   const reviewItems = [];
   const flaggedArray = Array.from(flaggedQuestions).map((n) => Number(n));
-  const mistakeBank = getMistakeBank();
+  const isBoardExam = !!activeQuizInstance.isBoardExam;
+  const mistakeBank = isBoardExam ? null : getMistakeBank();
 
   activeQuizInstance.questions.forEach((q, idx) => {
     const userChoice = userAnswers[idx];
@@ -1552,10 +1730,10 @@ async function submitQuizAttempt() {
 
     if (isCorrect) {
       score++;
-      if (activeQuizInstance.isWeakSpots && q.bankKey && mistakeBank[q.bankKey]) {
+      if (!isBoardExam && activeQuizInstance.isWeakSpots && q.bankKey && mistakeBank[q.bankKey]) {
         mistakeBank[q.bankKey].is_mastered = true;
       }
-    } else {
+    } else if (!isBoardExam) {
       recordQuestionMistake(q, activeQuizInstance.id);
     }
 
@@ -1568,8 +1746,10 @@ async function submitQuizAttempt() {
     });
   });
 
-  saveMistakeBank(mistakeBank);
-  renderWeakSpotsBanner();
+  if (!isBoardExam && mistakeBank) {
+    saveMistakeBank(mistakeBank);
+    renderWeakSpotsBanner();
+  }
 
   const pct = total > 0 ? Math.round((score / total) * 100) : 0;
   const scoreDisplay = document.getElementById("result-score-display") || document.getElementById("summary-score-text");
@@ -1577,7 +1757,11 @@ async function submitQuizAttempt() {
 
   const record = {
     id: "rec_" + Date.now(),
+    deckId: activeQuizInstance.id,
     title: activeQuizInstance.title,
+    subject: activeQuizInstance.subject || "General",
+    isBoardExam: isBoardExam,
+    boardExamScope: activeQuizInstance.boardExamScope || null,
     date: new Date().toISOString().split("T")[0],
     score: `${score} / ${total}`,
     percentage: `${pct}%`,
@@ -1611,6 +1795,9 @@ async function submitQuizAttempt() {
   try {
     updateRecordFilterCounts(currentRecordsCache);
     renderFilteredRecordsRows();
+    if (document.getElementById("view-board-exam")?.classList.contains("active")) {
+      renderBoardExamView();
+    }
   } catch (e) {
     console.warn("UI update warning:", e);
   }
@@ -1618,7 +1805,7 @@ async function submitQuizAttempt() {
 }
 
 /* --------------------------------------------------------------------------
-   9. PEN & PAPER MODE HANDLERS
+   10. PEN & PAPER MODE HANDLERS
    -------------------------------------------------------------------------- */
 function openPaperScoreModal() {
   if (!activeQuizInstance) return;
@@ -1688,6 +1875,7 @@ async function confirmPaperScoreLogging() {
   const mistakes = selectedPaperMistakes.size;
   const score = total - mistakes;
   const percentage = total > 0 ? Math.round((score / total) * 100) + "%" : "0%";
+  const isBoardExam = !!activeQuizInstance?.isBoardExam;
 
   const syntheticAnswers = {};
   activeQuizInstance.questions.forEach((q, idx) => {
@@ -1696,7 +1884,11 @@ async function confirmPaperScoreLogging() {
 
   const record = {
     id: "rec_" + Date.now(),
+    deckId: activeQuizInstance.id,
     title: activeQuizInstance.title + " (Pen & Paper)",
+    subject: activeQuizInstance.subject || "General",
+    isBoardExam: isBoardExam,
+    boardExamScope: activeQuizInstance.boardExamScope || null,
     date: new Date().toISOString().split("T")[0],
     score: `${score} / ${total}`,
     percentage: percentage,
@@ -1728,7 +1920,7 @@ function skipPaperScoreLogging() {
 }
 
 /* --------------------------------------------------------------------------
-   10. RESULT BREAKDOWN & HISTORICAL ATTEMPT REVIEW
+   11. RESULT BREAKDOWN & HISTORICAL ATTEMPT REVIEW
    -------------------------------------------------------------------------- */
 function updateSummaryFilterPillCounts(items) {
   const setEl = (id, val) => {
@@ -1766,9 +1958,15 @@ function updateQuestionAnswerKey(questionOriginalIdx, newAnswerKey) {
 
   try {
     const storedQuizzes = JSON.parse(localStorage.getItem("quizzes") || "[]");
-    const targetDeck = storedQuizzes.find((d) => d.id === activeQuizInstance.id);
+    const targetDeckId = targetQ.sourceDeckId || activeQuizInstance.id;
+    const targetDeck = storedQuizzes.find((d) => d.id === targetDeckId);
     if (targetDeck && targetDeck.questions) {
-      const deckQ = targetDeck.questions.find((q, idx) => q.id === targetQ.id || idx === questionOriginalIdx);
+      const deckQ = targetDeck.questions.find(
+        (q, idx) =>
+          (q.question && targetQ.question && q.question.trim() === targetQ.question.trim()) ||
+          q.id === targetQ.id ||
+          idx === questionOriginalIdx
+      );
       if (deckQ) {
         deckQ.answer = targetQ.answer;
         localStorage.setItem("quizzes", JSON.stringify(storedQuizzes));
@@ -1861,17 +2059,23 @@ function renderSummaryReviewItems(items) {
 
     let badgesHtml = q.isFlagged ? `<span class="review-item-badge badge-flagged">🚩 Flagged</span> ` : "";
     badgesHtml += q.isCorrect
-      ? `<span class="review-item-badge badge-correct">Question ${q.id} &bull; Correct</span>`
-      : `<span class="review-item-badge badge-wrong">Question ${q.id} &bull; Incorrect</span>`;
+      ? `<span class="review-item-badge badge-correct">Question ${q.originalIndex + 1} &bull; Correct</span>`
+      : `<span class="review-item-badge badge-wrong">Question ${q.originalIndex + 1} &bull; Incorrect</span>`;
+
+    if (q.sourceDeckTitle) {
+      badgesHtml += ` <span class="review-item-badge" style="background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-subtle);">📚 ${escapeHtml(q.sourceDeckTitle)}</span>`;
+    }
 
     const optionsDropdownHtml = q.options.map((opt) => {
       const isSelected = q.answer && q.answer.toLowerCase() === opt.letter.toLowerCase();
       return `<option value="${opt.letter.toLowerCase()}" ${isSelected ? "selected" : ""}>Option ${opt.letter.toUpperCase()}</option>`;
     }).join("");
 
+    const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
+
     card.innerHTML = `
-      <div style="display: flex; gap: 6px; margin-bottom: 8px;">${badgesHtml}</div>
-      <div style="font-weight: 800; font-size: 0.98rem; margin-bottom: 8px;">${q.id}. ${q.question}</div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">${badgesHtml}</div>
+      <div style="font-weight: 800; font-size: 0.98rem; margin-bottom: 8px;">${q.originalIndex + 1}. ${escapeHtml(rawPrompt)}</div>
       <div class="review-options-list">${optionsHtml}</div>
       ${q.explanation ? `<div class="explanation-callout" style="margin-top: 10px;"><strong>Rationale:</strong> ${q.explanation}</div>` : ""}
       <div class="review-card-key-control">
@@ -2009,9 +2213,15 @@ function renderAttemptReviewCards() {
       ? `<span class="review-item-badge badge-correct">Question ${idx + 1} &bull; Correct</span>`
       : `<span class="review-item-badge badge-wrong">Question ${idx + 1} &bull; Mistake</span>`;
 
+    if (q.sourceDeckTitle) {
+      badgesHtml += ` <span class="review-item-badge" style="background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-subtle);">📚 ${escapeHtml(q.sourceDeckTitle)}</span>`;
+    }
+
+    const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
+
     card.innerHTML = `
-      <div style="display: flex; gap: 6px; margin-bottom: 8px;">${badgesHtml}</div>
-      <div style="font-weight: 800; font-size: 1rem; margin-bottom: 8px;">${q.id || idx + 1}. ${q.question}</div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">${badgesHtml}</div>
+      <div style="font-weight: 800; font-size: 1rem; margin-bottom: 8px;">${idx + 1}. ${escapeHtml(rawPrompt)}</div>
       <div class="review-options-list">${optionsHtml}</div>
       ${q.explanation ? `<div class="explanation-callout" style="margin-top: 10px;"><strong>Rationale:</strong> ${q.explanation}</div>` : ""}
     `;
@@ -2027,7 +2237,7 @@ function renderAttemptReviewCards() {
 }
 
 /* --------------------------------------------------------------------------
-   11. RECORDS TABLE, STATISTICS, STREAKS & DELETION
+   12. RECORDS TABLE, STATISTICS, STREAKS & DELETION
    -------------------------------------------------------------------------- */
 function calculateRecordsStatistics(records) {
   const safeRecords = Array.isArray(records) ? records : [];
@@ -2045,7 +2255,10 @@ function calculateRecordsStatistics(records) {
 
   safeRecords.forEach((rec) => {
     const titleKey = (rec.title || "").replace(/\s*\(pen & paper\)/i, "").trim().toLowerCase();
-    const resolvedSubject = subjectMap[titleKey] || "General";
+    const resolvedSubject =
+      rec.subject && rec.subject !== "All Subjects"
+        ? rec.subject
+        : subjectMap[titleKey] || "General";
 
     let scoreNum = 0;
     let totalNum = 0;
@@ -2060,7 +2273,7 @@ function calculateRecordsStatistics(records) {
       scoreNum = totalNum - (rec.mistakesCount || 0);
     }
 
-    if (totalNum > 0) {
+    if (totalNum > 0 && resolvedSubject !== "All Subjects") {
       if (!subjectScores[resolvedSubject]) {
         subjectScores[resolvedSubject] = { totalScore: 0, totalQuestions: 0 };
       }
@@ -2097,7 +2310,6 @@ function calculateRecordsStatistics(records) {
     flagRateEl.innerText = `${flagPct}%`;
   }
 
-  // Timezone-safe Practice Streak Calculation
   const rawDateStrings = safeRecords
     .map((r) => {
       if (!r.date) return null;
@@ -2160,6 +2372,9 @@ async function renderRecordsTable() {
   updateRecordFilterCounts(currentRecordsCache);
   updateSortHeaderIcons();
   renderFilteredRecordsRows();
+  if (document.getElementById("view-board-exam")?.classList.contains("active")) {
+    renderBoardExamView();
+  }
   updateDashboardMetrics();
 }
 
@@ -2266,12 +2481,15 @@ function renderFilteredRecordsRows() {
     const modeBadge = r.mode === "paper"
       ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--surface-alt); border: 1px solid var(--border-subtle); color: var(--text-muted); margin-left: 6px;">Paper</span>`
       : "";
+    const boardBadge = r.isBoardExam
+      ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--accent-mint); border: 1px solid #bfdbfe; color: var(--primary); font-weight: 800; margin-left: 6px;">Board Exam</span>`
+      : "";
 
     row.innerHTML = `
-      <td><strong>${r.title}</strong> ${modeBadge}</td>
-      <td>${r.date}</td>
-      <td>${r.score}</td>
-      <td><span style="color: var(--primary); font-weight: 800;">${r.percentage}</span></td>
+      <td><strong>${escapeHtml(r.title)}</strong> ${boardBadge}${modeBadge}</td>
+      <td>${escapeHtml(r.date)}</td>
+      <td>${escapeHtml(r.score)}</td>
+      <td><span style="color: var(--primary); font-weight: 800;">${escapeHtml(r.percentage)}</span></td>
       <td style="text-align: center;">
         <button class="btn btn-danger" style="padding: 5px 12px; font-size: 0.8rem; white-space: nowrap;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
       </td>
@@ -2342,7 +2560,7 @@ async function clearAllRecords() {
 }
 
 /* --------------------------------------------------------------------------
-   12. MANUAL QUIZ CREATOR & DECK EDITOR
+   13. MANUAL QUIZ CREATOR & DECK EDITOR
    -------------------------------------------------------------------------- */
 function initManualCreator() {
   populateEditQuizDropdown();
@@ -2553,7 +2771,7 @@ async function saveManualQuiz(mode = "create") {
 }
 
 /* --------------------------------------------------------------------------
-   13. FILE UPLOAD & AI TEXT PARSING ENGINE
+   14. FILE UPLOAD & AI TEXT PARSING ENGINE
    -------------------------------------------------------------------------- */
 async function handleFileUpload(e) {
   const file = e.target.files[0];
@@ -2774,7 +2992,7 @@ function clearUploadForm() {
 }
 
 /* --------------------------------------------------------------------------
-   14. OFFLINE BACKUP (JSON IMPORT/EXPORT) & PDF PRINT EXPORT
+   15. OFFLINE BACKUP (JSON IMPORT/EXPORT) & PDF PRINT EXPORT
    -------------------------------------------------------------------------- */
 function exportDataBackup() {
   try {
@@ -2789,7 +3007,7 @@ function exportDataBackup() {
     const backupMetadata = {
       backup_summary: {
         app_name: "QuizHub",
-        version: "2.1",
+        version: "2.3",
         created_date: formattedDate,
         created_time: formattedTime,
         created_timestamp_iso: now.toISOString(),
@@ -2830,7 +3048,11 @@ function exportDataBackup() {
 
       return {
         id: String(rec.id || `rec_${Date.now()}_${idx}`),
+        deckId: rec.deckId || null,
         title: String(rec.title || "Untitled Attempt").trim(),
+        subject: rec.subject || "General",
+        isBoardExam: !!rec.isBoardExam,
+        boardExamScope: rec.boardExamScope || null,
         date: rec.date || formattedDate,
         score: String(rec.score || "0 / 0"),
         percentage: String(rec.percentage || "0%"),
@@ -2942,7 +3164,11 @@ function handleBackupFileSelect(event) {
         const rawItemMistakes = r.mistakenIndices || r.mistaken_indices || [];
         return {
           id: String(r.id || `rec_${Date.now()}_${i}`),
+          deckId: r.deckId || null,
           title: String(r.title || "Untitled Attempt").trim(),
+          subject: r.subject || "General",
+          isBoardExam: !!r.isBoardExam,
+          boardExamScope: r.boardExamScope || null,
           date: r.date || new Date().toISOString().split("T")[0],
           score: String(r.score || "0 / 0"),
           percentage: String(r.percentage || "0%"),
@@ -3084,7 +3310,7 @@ function exportQuizDeckToPDF(quizId) {
 }
 
 /* --------------------------------------------------------------------------
-   15. CLOUD SYNCHRONIZATION (SUPABASE PUSH & PULL)
+   16. CLOUD SYNCHRONIZATION (SUPABASE PUSH & PULL)
    -------------------------------------------------------------------------- */
 async function pushLocalDataToSupabase() {
   if (!currentUser) {
@@ -3221,6 +3447,7 @@ async function pullCloudDataToLocalStorage() {
       flaggedIndices: r.flagged_indices || [],
       questions: r.questions || [],
       userAnswers: r.user_answers || {},
+      isBoardExam: /board exam/i.test(r.title || ""),
     }));
 
     const localDecks = JSON.parse(localStorage.getItem("quizzes") || "[]");
@@ -3258,4 +3485,672 @@ async function pullCloudDataToLocalStorage() {
       ? showToast("Pull failed: " + err.message)
       : alert("Pull failed: " + err.message);
   }
+}
+
+/* --------------------------------------------------------------------------
+   17. DECK REPORT, COMPREHENSIVE ANALYTICS & BOARD EXAM VIEW
+   -------------------------------------------------------------------------- */
+function computeDeckAnalytics(deck, allRecords) {
+  const cleanDeckTitle = (deck.title || "").trim().toLowerCase();
+
+  const matchedRecords = allRecords.filter((rec) => {
+    if (rec.deckId && rec.deckId === deck.id) return true;
+    const recCleanTitle = (rec.title || "")
+      .replace(/\s*\(pen & paper\)/i, "")
+      .trim()
+      .toLowerCase();
+    return recCleanTitle === cleanDeckTitle;
+  });
+
+  const sortedAttempts = [...matchedRecords].sort((a, b) => {
+    const idTimeA = Number(String(a.id || "").replace("rec_", "")) || 0;
+    const idTimeB = Number(String(b.id || "").replace("rec_", "")) || 0;
+    if (idTimeA && idTimeB && a.date === b.date) return idTimeB - idTimeA;
+    return new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime();
+  });
+
+  const attemptsCount = sortedAttempts.length;
+
+  if (attemptsCount === 0) {
+    return {
+      deck,
+      attemptsCount: 0,
+      avgAccuracy: null,
+      lastScoreDisplay: "Not taken",
+      lastAccuracy: null,
+      highestScoreDisplay: "--",
+      highestAccuracy: null,
+      lowestScoreDisplay: "--",
+      lowestAccuracy: null,
+      frequencyText: "0 attempts",
+      commonMistakes: [],
+      history: [],
+    };
+  }
+
+  let sumPct = 0;
+  let validPctCount = 0;
+  let highestEntry = null;
+  let lowestEntry = null;
+
+  const parsedHistory = sortedAttempts.map((rec) => {
+    let pct = NaN;
+    if (rec.percentage !== undefined && rec.percentage !== null) {
+      pct = parseFloat(String(rec.percentage).replace("%", ""));
+    }
+    if (isNaN(pct) && rec.score) {
+      const m = String(rec.score).match(/(\d+)\s*\/\s*(\d+)/);
+      if (m && parseInt(m[2], 10) > 0) {
+        pct = Math.round((parseInt(m[1], 10) / parseInt(m[2], 10)) * 100);
+      }
+    }
+
+    const safePct = isNaN(pct) ? 0 : Math.round(pct);
+    sumPct += safePct;
+    validPctCount++;
+
+    const entry = {
+      id: rec.id,
+      date: rec.date || "Unknown",
+      score: rec.score || "0 / 0",
+      percentage: safePct,
+      mode: rec.mode === "paper" ? "Pen & Paper" : "On Device",
+      mistakesCount: rec.mistakesCount ?? (Array.isArray(rec.mistakenIndices) ? rec.mistakenIndices.length : 0),
+    };
+
+    if (!highestEntry || safePct > highestEntry.percentage) {
+      highestEntry = entry;
+    }
+    if (!lowestEntry || safePct < lowestEntry.percentage) {
+      lowestEntry = entry;
+    }
+
+    return entry;
+  });
+
+  const avgAccuracy = validPctCount > 0 ? Math.round(sumPct / validPctCount) : 0;
+  const lastEntry = parsedHistory[0];
+
+  const uniqueDates = Array.from(new Set(parsedHistory.map((h) => h.date))).sort();
+  let frequencyText = `${attemptsCount} attempt${attemptsCount > 1 ? "s" : ""}`;
+  if (uniqueDates.length === 1) {
+    frequencyText = `${attemptsCount}x on ${uniqueDates[0]}`;
+  } else if (uniqueDates.length > 1) {
+    const firstDate = new Date(uniqueDates[0]);
+    const latestDate = new Date(uniqueDates[uniqueDates.length - 1]);
+    const spanDays = Math.max(1, Math.round((latestDate - firstDate) / (1000 * 60 * 60 * 24)) + 1);
+    const perWeek = ((attemptsCount / spanDays) * 7).toFixed(1);
+    frequencyText = `${attemptsCount}x in ${spanDays}d (~${perWeek}/wk)`;
+  }
+
+  const mistakeFrequencyMap = new Map();
+  sortedAttempts.forEach((rec) => {
+    const qList = Array.isArray(rec.questions) ? rec.questions : [];
+    const mistakenIdxs = Array.isArray(rec.mistakenIndices) ? rec.mistakenIndices : [];
+
+    mistakenIdxs.forEach((idx) => {
+      const qObj = qList[idx];
+      if (!qObj || !qObj.question) return;
+      const cleanPrompt = String(qObj.question).replace(/^\d+[\.\)]\s*/, "").trim();
+      const mapKey = cleanPrompt.toLowerCase();
+
+      if (!mistakeFrequencyMap.has(mapKey)) {
+        const correctOpt = (qObj.options || []).find(
+          (o) => o.letter && qObj.answer && o.letter.toLowerCase() === qObj.answer.toLowerCase()
+        );
+        mistakeFrequencyMap.set(mapKey, {
+          questionText: cleanPrompt,
+          answerLetter: (qObj.answer || "").toUpperCase(),
+          answerText: correctOpt ? correctOpt.text : "",
+          missCount: 1,
+        });
+      } else {
+        mistakeFrequencyMap.get(mapKey).missCount += 1;
+      }
+    });
+  });
+
+  const commonMistakes = Array.from(mistakeFrequencyMap.values()).sort(
+    (a, b) => b.missCount - a.missCount
+  );
+
+  return {
+    deck,
+    attemptsCount,
+    avgAccuracy,
+    lastScoreDisplay: `${lastEntry.score} (${lastEntry.percentage}%)`,
+    lastAccuracy: lastEntry.percentage,
+    highestScoreDisplay: `${highestEntry.score} (${highestEntry.percentage}%)`,
+    highestAccuracy: highestEntry.percentage,
+    lowestScoreDisplay: `${lowestEntry.score} (${lowestEntry.percentage}%)`,
+    lowestAccuracy: lowestEntry.percentage,
+    frequencyText,
+    commonMistakes,
+    history: parsedHistory,
+  };
+}
+
+function buildReportCardHTML(stats, includeHeader = false) {
+  const accentColor = getSubjectColor(stats.deck.subject || "General", stats.deck.colorAccent);
+
+  const headerHTML = includeHeader
+    ? `
+      <div class="segregated-deck-header">
+        <div>
+          <span class="subject-toggle-pill" style="background: color-mix(in srgb, ${accentColor} 14%, #ffffff); color: ${accentColor}; margin-bottom: 6px;">
+            📁 ${escapeHtml(stats.deck.subject || "General")}
+          </span>
+          <h4 style="font-size: 1.15rem; font-weight: 800; color: var(--text-header); margin: 4px 0 2px;">
+            ${escapeHtml(stats.deck.title)}
+          </h4>
+          <span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">
+            ${stats.deck.totalQuestions || (stats.deck.questions ? stats.deck.questions.length : 0)} Items &bull; Added ${escapeHtml(stats.deck.uploadedAt || "N/A")}
+          </span>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <button type="button" class="btn btn-secondary" style="padding: 7px 14px; font-size: 0.8rem;" onclick="closeAllTestsAnalyticsModal(); launchQuizById('${stats.deck.id}')">
+            Practice Deck
+          </button>
+        </div>
+      </div>
+    `
+    : "";
+
+  if (stats.attemptsCount === 0) {
+    return `
+      <div class="${includeHeader ? "segregated-deck-card" : ""}" style="${includeHeader ? `border-left: 4px solid ${accentColor};` : ""}">
+        ${headerHTML}
+        <div style="text-align: center; padding: 24px 16px; background: var(--surface-alt); border-radius: 14px; border: 1px dashed var(--border-subtle);">
+          <p style="font-weight: 700; color: var(--text-muted); font-size: 0.9rem;">No test attempts recorded for this deck yet.</p>
+          <button type="button" class="btn" style="margin-top: 12px; background: ${accentColor}; border-color: ${accentColor};" onclick="closeDeckReportModal(); closeAllTestsAnalyticsModal(); launchQuizById('${stats.deck.id}')">
+            Take First Attempt
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  const mistakesHTML =
+    stats.commonMistakes.length === 0
+      ? `<p style="font-size: 0.85rem; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; padding: 10px 14px; border-radius: 12px; font-weight: 700;">Zero recurring mistakes recorded across all attempts!</p>`
+      : stats.commonMistakes
+          .slice(0, 8)
+          .map(
+            (m) => `
+            <div class="report-mistake-row">
+              <div>
+                <div class="report-mistake-text">${escapeHtml(m.questionText)}</div>
+                ${
+                  m.answerLetter
+                    ? `<div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 4px; font-weight: 600;">
+                        Correct Key: <strong style="color: var(--primary);">${escapeHtml(m.answerLetter)}</strong>${m.answerText ? ` — ${escapeHtml(m.answerText)}` : ""}
+                      </div>`
+                    : ""
+                }
+              </div>
+              <span class="report-mistake-count">Missed ${m.missCount}x</span>
+            </div>
+          `
+          )
+          .join("");
+
+  const historyRowsHTML = stats.history
+    .map(
+      (h, i) => `
+      <tr style="cursor: pointer;" onclick="closeDeckReportModal(); closeAllTestsAnalyticsModal(); openFullAttemptReview('${h.id}')">
+        <td>#${stats.history.length - i}</td>
+        <td>${escapeHtml(h.date)}</td>
+        <td><strong>${escapeHtml(h.score)}</strong></td>
+        <td><span style="font-weight: 800; color: ${accentColor};">${h.percentage}%</span></td>
+        <td>${escapeHtml(h.mode)}</td>
+      </tr>
+    `
+    )
+    .join("");
+
+  return `
+    <div class="${includeHeader ? "segregated-deck-card" : ""}" style="${includeHeader ? `border-left: 4px solid ${accentColor};` : ""}">
+      ${headerHTML}
+
+      <div class="report-kpi-grid">
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Average Score</span>
+          <span class="report-kpi-val" style="color: ${accentColor};">${stats.avgAccuracy}%</span>
+          <span class="report-kpi-sub">Across ${stats.attemptsCount} attempt${stats.attemptsCount > 1 ? "s" : ""}</span>
+        </div>
+
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Test Frequency</span>
+          <span class="report-kpi-val" style="font-size: 1rem;">${escapeHtml(stats.frequencyText)}</span>
+          <span class="report-kpi-sub">Attempt cadence</span>
+        </div>
+
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Last Score</span>
+          <span class="report-kpi-val">${escapeHtml(stats.lastScoreDisplay)}</span>
+          <span class="report-kpi-sub">${escapeHtml(stats.history[0].date)}</span>
+        </div>
+
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Highest Score</span>
+          <span class="report-kpi-val" style="color: #059669;">${escapeHtml(stats.highestScoreDisplay)}</span>
+          <span class="report-kpi-sub">Personal best</span>
+        </div>
+
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Lowest Score</span>
+          <span class="report-kpi-val" style="color: var(--red);">${escapeHtml(stats.lowestScoreDisplay)}</span>
+          <span class="report-kpi-sub">Baseline floor</span>
+        </div>
+
+        <div class="report-kpi-box">
+          <span class="report-kpi-label">Recurring Weak Items</span>
+          <span class="report-kpi-val">${stats.commonMistakes.length}</span>
+          <span class="report-kpi-sub">Unique missed questions</span>
+        </div>
+      </div>
+
+      <div class="report-section-title">
+        <span>Common Mistake Items</span>
+        <span style="font-size: 0.72rem; font-weight: 700;">Top ${Math.min(8, stats.commonMistakes.length)} of ${stats.commonMistakes.length}</span>
+      </div>
+      <div>${mistakesHTML}</div>
+
+      <div class="report-section-title">
+        <span>History of Taken Test Scores</span>
+        <span style="font-size: 0.72rem; font-weight: 700;">Tap row to review</span>
+      </div>
+      <div class="table-responsive" style="margin-top: 0;">
+        <table class="report-history-table">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th>Date</th>
+              <th>Score</th>
+              <th>Accuracy</th>
+              <th>Mode</th>
+            </tr>
+          </thead>
+          <tbody>${historyRowsHTML}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function openDeckReportModal(quizId) {
+  document.querySelectorAll(".card-menu-dropdown").forEach((d) => d.classList.remove("show"));
+
+  const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const deck = storedDecks.find((q) => q.id === quizId);
+  if (!deck) return;
+
+  const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const stats = computeDeckAnalytics(deck, allRecords);
+  const accentColor = getSubjectColor(deck.subject || "General", deck.colorAccent);
+
+  const badgeEl = document.getElementById("deck-report-subject-badge");
+  if (badgeEl) {
+    badgeEl.innerText = `📁 ${deck.subject || "General"}`;
+    badgeEl.style.background = `color-mix(in srgb, ${accentColor} 14%, #ffffff)`;
+    badgeEl.style.color = accentColor;
+  }
+
+  const titleEl = document.getElementById("deck-report-title");
+  if (titleEl) titleEl.innerText = `${deck.title} — Performance Report`;
+
+  const subtitleEl = document.getElementById("deck-report-subtitle");
+  if (subtitleEl) {
+    subtitleEl.innerText = `${deck.totalQuestions || (deck.questions ? deck.questions.length : 0)} Questions • Added on ${deck.uploadedAt || "N/A"}`;
+  }
+
+  const bodyEl = document.getElementById("deck-report-body");
+  if (bodyEl) {
+    bodyEl.innerHTML = buildReportCardHTML(stats, false);
+    bodyEl.scrollTop = 0;
+  }
+
+  const modal = document.getElementById("deck-report-modal");
+  if (modal) modal.style.display = "flex";
+}
+
+function closeDeckReportModal() {
+  const modal = document.getElementById("deck-report-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function openAllTestsAnalyticsModal() {
+  closeSidebar();
+
+  const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
+    (d) => d.isActive !== false
+  );
+  const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+
+  const searchInput = document.getElementById("analytics-modal-search");
+  if (searchInput) searchInput.value = "";
+
+  const allStats = storedDecks.map((deck) => computeDeckAnalytics(deck, allRecords));
+
+  const testedDecks = allStats.filter((s) => s.attemptsCount > 0);
+  const totalAttemptsAll = allStats.reduce((acc, s) => acc + s.attemptsCount, 0);
+  const globalAvg =
+    testedDecks.length > 0
+      ? Math.round(testedDecks.reduce((acc, s) => acc + s.avgAccuracy, 0) / testedDecks.length)
+      : 0;
+
+  const summaryStrip = document.getElementById("all-tests-summary-strip");
+  if (summaryStrip) {
+    summaryStrip.innerHTML = `
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Active Test Decks</span>
+        <span class="report-kpi-val">${storedDecks.length}</span>
+        <span class="report-kpi-sub">${testedDecks.length} tested &bull; ${storedDecks.length - testedDecks.length} untested</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Total Recorded Runs</span>
+        <span class="report-kpi-val">${totalAttemptsAll}</span>
+        <span class="report-kpi-sub">Across all active decks</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Cross-Deck Mean</span>
+        <span class="report-kpi-val" style="color: var(--primary);">${globalAvg}%</span>
+        <span class="report-kpi-sub">Average accuracy per tested deck</span>
+      </div>
+    `;
+  }
+
+  const bodyEl = document.getElementById("all-tests-analytics-body");
+  if (bodyEl) {
+    if (allStats.length === 0) {
+      bodyEl.innerHTML = `<p style="text-align: center; color: var(--text-muted); padding: 24px;">No active quiz decks found in your library.</p>`;
+    } else {
+      bodyEl.innerHTML = allStats
+        .map(
+          (stats) => `
+          <div class="segregated-deck-wrapper" data-search="${escapeHtml((stats.deck.title + " " + (stats.deck.subject || "General")).toLowerCase())}">
+            ${buildReportCardHTML(stats, true)}
+          </div>
+        `
+        )
+        .join("");
+    }
+    bodyEl.scrollTop = 0;
+  }
+
+  const modal = document.getElementById("all-tests-analytics-modal");
+  if (modal) modal.style.display = "flex";
+}
+
+function filterAllTestsAnalytics(query) {
+  const term = (query || "").toLowerCase().trim();
+  const wrappers = document.querySelectorAll("#all-tests-analytics-body .segregated-deck-wrapper");
+  wrappers.forEach((w) => {
+    const hay = w.dataset.search || "";
+    w.style.display = !term || hay.includes(term) ? "" : "none";
+  });
+}
+
+function closeAllTestsAnalyticsModal() {
+  const modal = document.getElementById("all-tests-analytics-modal");
+  if (modal) modal.style.display = "none";
+}
+
+// --- Board Exam Dedicated View & Historical Analytics ---
+function getBoardExamRecords(allRecords) {
+  return (allRecords || []).filter(
+    (r) => r.isBoardExam === true || /board exam/i.test(r.title || "")
+  );
+}
+
+function parseRecordPct(rec) {
+  let pct = NaN;
+  if (rec.percentage !== undefined && rec.percentage !== null) {
+    pct = parseFloat(String(rec.percentage).replace("%", ""));
+  }
+  if (isNaN(pct) && rec.score) {
+    const m = String(rec.score).match(/(\d+)\s*\/\s*(\d+)/);
+    if (m && parseInt(m[2], 10) > 0) {
+      pct = Math.round((parseInt(m[1], 10) / parseInt(m[2], 10)) * 100);
+    }
+  }
+  return isNaN(pct) ? 0 : Math.round(pct);
+}
+
+function renderBoardExamView() {
+  const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
+    (d) => d.isActive !== false && Array.isArray(d.questions) && d.questions.length > 0
+  );
+  const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const boardRecords = getBoardExamRecords(allRecords);
+
+  // Group active decks by subject
+  const subjectsMap = {};
+  storedDecks.forEach((d) => {
+    const subj = d.subject || "General";
+    if (!subjectsMap[subj]) subjectsMap[subj] = [];
+    subjectsMap[subj].push(d);
+  });
+
+  const subjectNames = Object.keys(subjectsMap);
+  const totalPoolAll = storedDecks.reduce((acc, d) => acc + d.questions.length, 0);
+
+  // 1. Global Board Exam KPIs
+  const globalKpisEl = document.getElementById("board-exam-global-kpis");
+  if (globalKpisEl) {
+    const totalTaken = boardRecords.length;
+    const avgAll =
+      totalTaken > 0
+        ? Math.round(boardRecords.reduce((acc, r) => acc + parseRecordPct(r), 0) / totalTaken)
+        : 0;
+    const bestRun =
+      totalTaken > 0
+        ? boardRecords.reduce((best, r) => (parseRecordPct(r) > parseRecordPct(best) ? r : best), boardRecords[0])
+        : null;
+
+    globalKpisEl.innerHTML = `
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Board Exams Taken</span>
+        <span class="report-kpi-val">${totalTaken}</span>
+        <span class="report-kpi-sub">Isolated from Mistake Bank</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Board Exam Mean</span>
+        <span class="report-kpi-val" style="color: var(--primary);">${avgAll}%</span>
+        <span class="report-kpi-sub">Across ${totalTaken} simulation${totalTaken === 1 ? "" : "s"}</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Highest Board Score</span>
+        <span class="report-kpi-val" style="color: #059669;">${bestRun ? `${escapeHtml(bestRun.score)} (${parseRecordPct(bestRun)}%)` : "--"}</span>
+        <span class="report-kpi-sub">${bestRun ? escapeHtml(bestRun.title) : "No runs yet"}</span>
+      </div>
+    `;
+  }
+
+  // 2. Comprehensive All-Subjects Hero Card
+  const compCardEl = document.getElementById("board-exam-comprehensive-card");
+  if (compCardEl) {
+    const compRecords = boardRecords.filter(
+      (r) =>
+        r.boardExamScope === "comprehensive" ||
+        r.deckId === "board_exam_comprehensive_all" ||
+        /comprehensive board exam/i.test(r.title || "")
+    );
+    const compAvg =
+      compRecords.length > 0
+        ? Math.round(compRecords.reduce((acc, r) => acc + parseRecordPct(r), 0) / compRecords.length)
+        : null;
+    const compLast = compRecords.length > 0 ? `${compRecords[0].score} (${parseRecordPct(compRecords[0])}%)` : "Not taken";
+    const compHigh =
+      compRecords.length > 0
+        ? `${Math.max(...compRecords.map(parseRecordPct))}%`
+        : "--";
+
+    compCardEl.innerHTML = `
+      <div class="board-exam-hero-card">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin-bottom: 14px;">
+          <div>
+            <span class="subject-toggle-pill" style="margin-bottom: 6px;">🏛️ Multi-Subject Simulation</span>
+            <h4 style="font-size: 1.25rem; font-weight: 800; color: var(--text-header);">Full Comprehensive Board Exam (All Subjects)</h4>
+            <p class="subtitle" style="font-size: 0.84rem;">
+              Draws balanced quotas across ${subjectNames.length} subject${subjectNames.length === 1 ? "" : "s"} &bull; ${storedDecks.length} deck${storedDecks.length === 1 ? "" : "s"} &bull; ${totalPoolAll} total items
+            </p>
+          </div>
+          <button type="button" class="btn" onclick="launchComprehensiveBoardExam()">
+            🎓 Start Comprehensive Exam
+          </button>
+        </div>
+
+        <div class="board-exam-mini-stats">
+          <div class="board-exam-mini-box">
+            <span class="report-kpi-label">Attempts</span>
+            <strong style="font-size: 0.95rem;">${compRecords.length}</strong>
+          </div>
+          <div class="board-exam-mini-box">
+            <span class="report-kpi-label">Average</span>
+            <strong style="font-size: 0.95rem; color: var(--primary);">${compAvg !== null ? `${compAvg}%` : "--"}</strong>
+          </div>
+          <div class="board-exam-mini-box">
+            <span class="report-kpi-label">Last Score</span>
+            <strong style="font-size: 0.95rem;">${escapeHtml(compLast)}</strong>
+          </div>
+          <div class="board-exam-mini-box">
+            <span class="report-kpi-label">Highest</span>
+            <strong style="font-size: 0.95rem; color: #059669;">${compHigh}</strong>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // 3. Individual Subject Board Exam Cards
+  const subjListEl = document.getElementById("board-exam-subjects-list");
+  if (subjListEl) {
+    if (subjectNames.length === 0) {
+      subjListEl.innerHTML = `<p style="color: var(--text-muted); font-size: 0.9rem;">No active subjects available in your library.</p>`;
+    } else {
+      subjListEl.innerHTML = `<div class="board-exam-subject-grid">${subjectNames
+        .map((subjectName) => {
+          const decks = subjectsMap[subjectName];
+          const poolSize = decks.reduce((acc, d) => acc + d.questions.length, 0);
+          const accent = getSubjectColor(subjectName);
+          const subjRecs = boardRecords.filter(
+            (r) =>
+              (r.subject || "").trim().toLowerCase() === subjectName.trim().toLowerCase() &&
+              r.boardExamScope !== "comprehensive" &&
+              r.deckId !== "board_exam_comprehensive_all"
+          );
+
+          const avg =
+            subjRecs.length > 0
+              ? Math.round(subjRecs.reduce((acc, r) => acc + parseRecordPct(r), 0) / subjRecs.length)
+              : null;
+          const lastStr = subjRecs.length > 0 ? `${subjRecs[0].score} (${parseRecordPct(subjRecs[0])}%)` : "Not taken";
+          const highStr = subjRecs.length > 0 ? `${Math.max(...subjRecs.map(parseRecordPct))}%` : "--";
+          const lowStr = subjRecs.length > 0 ? `${Math.min(...subjRecs.map(parseRecordPct))}%` : "--";
+
+          return `
+            <div class="board-exam-subject-card" style="border-left: 4px solid ${accent};">
+              <div>
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 8px;">
+                  <div>
+                    <h4 style="font-size: 1.08rem; font-weight: 800; color: var(--text-header);">📁 ${escapeHtml(subjectName)}</h4>
+                    <span style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">
+                      ${decks.length} Deck${decks.length > 1 ? "s" : ""} &bull; ${poolSize} Questions Pool
+                    </span>
+                  </div>
+                  <button type="button" class="btn" style="background: ${accent}; border-color: ${accent}; padding: 7px 14px; font-size: 0.8rem;" onclick="launchSubjectBoardExam('${encodeURIComponent(subjectName)}')">
+                    🎓 Take Exam
+                  </button>
+                </div>
+              </div>
+
+              <div class="board-exam-mini-stats">
+                <div class="board-exam-mini-box">
+                  <span class="report-kpi-label">Attempts</span>
+                  <strong style="font-size: 0.9rem;">${subjRecs.length}</strong>
+                </div>
+                <div class="board-exam-mini-box">
+                  <span class="report-kpi-label">Average</span>
+                  <strong style="font-size: 0.9rem; color: ${accent};">${avg !== null ? `${avg}%` : "--"}</strong>
+                </div>
+                <div class="board-exam-mini-box">
+                  <span class="report-kpi-label">Last Score</span>
+                  <strong style="font-size: 0.9rem;">${escapeHtml(lastStr)}</strong>
+                </div>
+                <div class="board-exam-mini-box">
+                  <span class="report-kpi-label">Best / Low</span>
+                  <strong style="font-size: 0.9rem;">${highStr} / ${lowStr}</strong>
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("")}</div>`;
+    }
+  }
+
+  // 4. Populate History Filter & Render Historical Table
+  const filterSelect = document.getElementById("board-exam-history-filter");
+  if (filterSelect) {
+    const prevVal = filterSelect.value || "all";
+    filterSelect.innerHTML =
+      `<option value="all">All Board Exams (${boardRecords.length})</option>` +
+      `<option value="comprehensive">Comprehensive All-Subjects</option>` +
+      subjectNames
+        .map((s) => `<option value="${escapeHtml(s.toLowerCase())}">${escapeHtml(s)}</option>`)
+        .join("");
+    if (Array.from(filterSelect.options).some((o) => o.value === prevVal)) {
+      filterSelect.value = prevVal;
+    }
+  }
+
+  renderBoardExamHistoryTable();
+}
+
+function renderBoardExamHistoryTable() {
+  const tbody = document.getElementById("board-exam-history-body");
+  if (!tbody) return;
+
+  const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  let boardRecords = getBoardExamRecords(allRecords);
+
+  const filterVal = (document.getElementById("board-exam-history-filter")?.value || "all").toLowerCase();
+  if (filterVal === "comprehensive") {
+    boardRecords = boardRecords.filter(
+      (r) =>
+        r.boardExamScope === "comprehensive" ||
+        r.deckId === "board_exam_comprehensive_all" ||
+        /comprehensive board exam/i.test(r.title || "")
+    );
+  } else if (filterVal !== "all") {
+    boardRecords = boardRecords.filter(
+      (r) => (r.subject || "").trim().toLowerCase() === filterVal
+    );
+  }
+
+  if (boardRecords.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 24px;">No Board Exam attempts recorded yet.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = boardRecords
+    .map((r, idx) => {
+      const recordId = r.id || `rec_${idx}`;
+      const pct = parseRecordPct(r);
+      const modeLabel = r.mode === "paper" ? "Pen & Paper" : "On Device";
+      return `
+        <tr onclick="if(!event.target.closest('button')) openFullAttemptReview('${recordId}')">
+          <td><strong>${escapeHtml(r.title)}</strong></td>
+          <td>${escapeHtml(r.date)}</td>
+          <td>${escapeHtml(r.score)}</td>
+          <td><span style="color: var(--primary); font-weight: 800;">${pct}%</span></td>
+          <td>${modeLabel}</td>
+          <td style="text-align: center;">
+            <button class="btn btn-danger" style="padding: 5px 12px; font-size: 0.8rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
 }

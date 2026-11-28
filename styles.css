@@ -434,6 +434,7 @@ aside h2 {
   border-bottom: 1px solid var(--border-card);
   cursor: pointer;
   user-select: none;
+  gap: 10px;
 }
 
 .subject-badge {
@@ -452,6 +453,29 @@ aside h2 {
   background-color: var(--subj-accent, var(--primary));
   box-shadow: 0 0 0 2px #fff, 0 0 0 3px color-mix(in srgb, var(--subj-accent, var(--primary)) 30%, transparent);
   flex-shrink: 0;
+}
+
+.btn-subject-board-exam {
+  background-color: color-mix(in srgb, var(--subj-accent, var(--primary)) 12%, #ffffff);
+  border: 1px solid color-mix(in srgb, var(--subj-accent, var(--primary)) 32%, transparent);
+  border-radius: var(--radius-pill);
+  padding: 5px 12px;
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: var(--subj-accent, var(--primary));
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.btn-subject-board-exam:hover {
+  background-color: var(--subj-accent, var(--primary));
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--subj-accent, var(--primary)) 28%, transparent);
 }
 
 .btn-subject-theme {
@@ -552,7 +576,7 @@ aside h2 {
 }
 
 .quiz-card::before {
-  display: none !important; /* Cleanup thick left bars */
+  display: none !important;
 }
 
 .quiz-card:hover {
@@ -908,7 +932,6 @@ select {
    9. QUIZ RUNNER, IMMERSIVE LAYOUT & FLOATING MATRIX
    ========================================================================== */
 
-/* The Distraction-Free Shell */
 .app-container.quiz-focus-mode .search-pill-box,
 .app-container.quiz-focus-mode aside,
 .app-container.quiz-focus-mode .top-action-bar,
@@ -934,7 +957,6 @@ select {
   padding: 0 !important;
 }
 
-/* Centered & Clean Active Runner Card */
 #quiz-active-runner {
   width: 100%;
   max-width: 720px;
@@ -977,7 +999,6 @@ select {
   gap: 8px;
 }
 
-/* Pill utility for top & bottom buttons */
 .runner-pill-btn {
   border-radius: 9999px !important;
   padding: 7px 18px !important;
@@ -991,7 +1012,6 @@ select {
   color: #b45309 !important;
 }
 
-/* Segmented Progress Track */
 .quiz-progress-segments {
   display: flex;
   gap: 6px;
@@ -1020,16 +1040,26 @@ select {
   background: #f87171;
 }
 
-/* Clean Question Typography */
 .quiz-question-prompt {
   font-size: 1.12rem;
-  font-weight: 400; /* Change from 800 to normal weight */
+  font-weight: 400;
   color: #0f172a;
   line-height: 1.5;
   margin-bottom: 24px;
 }
 
-/* Original Rounded Full-Width Option Pills */
+.quiz-source-deck-chip {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  margin-bottom: 10px;
+}
+
 .quiz-options-list {
   display: flex;
   flex-direction: column;
@@ -1071,14 +1101,13 @@ select {
   min-width: 22px;
 }
 
-/* Anchored Sticky Bottom Bar */
 .quiz-runner-bottom-bar {
   position: fixed !important;
   bottom: 18px !important;
   left: 50% !important;
   transform: translateX(-50%) !important;
   width: calc(100% - 32px) !important;
-  max-width: 720px !important; /* Matches wrapper width */
+  max-width: 720px !important;
   z-index: 100 !important;
   display: flex !important;
   justify-content: space-between !important;
@@ -1118,7 +1147,6 @@ select {
   transition: all 0.15s ease;
 }
 
-/* Floating Matrix Skim Drawer */
 .quiz-matrix-overlay {
   display: none;
   position: fixed;
@@ -1144,7 +1172,7 @@ select {
   transform: translate(-50%, -50%);
   bottom: auto;
   width: 100%;
-  max-width: 520px; /* Aligns with paper modal max-width (540px) */
+  max-width: 520px;
   background: #ffffff;
   border-radius: var(--radius-card, 20px);
   border: 1px solid var(--border-subtle, #e2e8f0);
@@ -1204,15 +1232,15 @@ select {
   color: var(--text-header, #0f172a);
 }
 
-/* Dynamic Grid matching paper modal scroll behavior */
 .matrix-grid {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
   gap: 10px;
-  max-height: 48vh; /* Matches paper modal 44-48vh scrollable viewport */
+  max-height: 48vh;
   overflow-y: auto;
   padding: 4px;
 }
+
 .matrix-node {
   aspect-ratio: 1;
   border-radius: 10px;
@@ -1590,7 +1618,6 @@ td:last-child {
 .mistake-check-item.is-wrong .mistake-box::after { content: "✕"; }
 .mode-card-btn.selected svg { stroke: var(--primary); }
 
-/* Color Swatches in Rename/Theme Modals */
 .swatch-btn {
   width: 26px;
   height: 26px;
@@ -1735,7 +1762,7 @@ td:last-child {
   }
 
   .subject-frame-header {
-    flex-wrap: nowrap !important;
+    flex-wrap: wrap !important;
     gap: 8px !important;
   }
 
@@ -1748,6 +1775,7 @@ td:last-child {
 
   .subject-header-actions {
     flex-shrink: 0 !important;
+    flex-wrap: wrap !important;
   }
 
   .subject-toggle-pill {
@@ -1994,5 +2022,232 @@ td:last-child {
   .pdf-ans-rationale {
     color: #333;
     margin-top: 2px;
+  }
+}
+
+/* ==========================================================================
+   16. DECK REPORT, COMPREHENSIVE ANALYTICS & BOARD EXAM VIEW
+   ========================================================================== */
+
+.btn-deck-report {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
+  color: var(--text-header);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  flex-shrink: 0;
+}
+
+.btn-deck-report:hover {
+  background: var(--accent-mint);
+  border-color: var(--primary-light);
+  color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.report-modal-wide {
+  max-width: 720px !important;
+  padding: 28px !important;
+}
+
+.report-modal-xl {
+  max-width: 960px !important;
+  padding: 28px !important;
+}
+
+.report-modal-scroll {
+  max-height: 70vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.report-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.report-kpi-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.report-kpi-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--text-muted);
+}
+
+.report-kpi-val {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--text-header);
+}
+
+.report-kpi-sub {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.report-section-title {
+  font-size: 0.85rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  margin: 18px 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.report-mistake-row {
+  background: var(--red-bg);
+  border: 1px solid #fecaca;
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.report-mistake-text {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text-header);
+  line-height: 1.4;
+}
+
+.report-mistake-count {
+  font-size: 0.74rem;
+  font-weight: 800;
+  background: var(--red);
+  color: #ffffff;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.report-history-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 6px;
+}
+
+.report-history-table th {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-alt);
+}
+
+.report-history-table td {
+  padding: 9px 10px;
+  border-radius: 0 !important;
+  border-left: none !important;
+  border-right: none !important;
+  border-top: none !important;
+  border-bottom: 1px solid var(--border-card) !important;
+  font-size: 0.84rem;
+}
+
+.segregated-deck-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 20px;
+  margin-bottom: 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+.segregated-deck-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border-card);
+  flex-wrap: wrap;
+}
+
+.board-exam-hero-card {
+  background: linear-gradient(135deg, #eff6ff 0%, #ffffff 100%);
+  border: 1.5px solid var(--primary-light);
+  border-radius: 20px;
+  padding: 22px 24px;
+  margin-bottom: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.board-exam-subject-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.board-exam-subject-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 20px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.board-exam-mini-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.board-exam-mini-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border-card);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.board-exam-mini-box span {
+  display: block;
+}
+
+@media (max-width: 768px) {
+  .report-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .board-exam-subject-grid {
+    grid-template-columns: 1fr;
+  }
+  .board-exam-mini-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .report-modal-wide,
+  .report-modal-xl {
+    padding: 18px !important;
+  }
+  .quiz-card-actions .btn-deck-report {
+    width: 38px !important;
+    height: 38px !important;
   }
 }
