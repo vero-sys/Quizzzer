@@ -40,6 +40,8 @@ let draggedItem = null;
 // Speed Test State Machine
 let pendingSpeedDeck = null;
 let selectedSpeedPaceSec = 6;
+let customSpeedPaceSec = 15;
+let isCustomSpeedPaceActive = false;
 let isSpeedShuffleEnabled = false;
 let speedTimerInterval = null;
 let isSpeedPaused = false;
@@ -1507,7 +1509,17 @@ function openSpeedLaunchModal(quizId) {
     if (hint) hint.innerText = `(max ${total} cards)`;
   }
 
-  selectSpeedPace(selectedSpeedPaceSec || 6);
+  const customInput = document.getElementById("speed-custom-sec-input");
+  if (customInput) {
+    customInput.value = customSpeedPaceSec || 15;
+  }
+
+  if (isCustomSpeedPaceActive) {
+    activateCustomSpeedPace();
+  } else {
+    selectSpeedPace(selectedSpeedPaceSec || 6);
+  }
+
   isSpeedShuffleEnabled = false;
   const shufBtn = document.getElementById("btn-speed-toggle-shuffle");
   const shufLbl = document.getElementById("speed-shuffle-btn-text");
@@ -1525,9 +1537,37 @@ function closeSpeedLaunchModal() {
 }
 
 function selectSpeedPace(seconds) {
+  isCustomSpeedPaceActive = false;
   selectedSpeedPaceSec = Number(seconds) || 6;
   document.querySelectorAll(".speed-pace-btn").forEach((btn) => {
     btn.classList.toggle("selected", Number(btn.dataset.sec) === selectedSpeedPaceSec);
+  });
+}
+
+function activateCustomSpeedPace() {
+  isCustomSpeedPaceActive = true;
+  const customInput = document.getElementById("speed-custom-sec-input");
+  let val = customInput ? parseInt(customInput.value, 10) : customSpeedPaceSec;
+  if (isNaN(val) || val < 1) val = 15;
+  if (val > 300) val = 300;
+  customSpeedPaceSec = val;
+  selectedSpeedPaceSec = val;
+
+  document.querySelectorAll(".speed-pace-btn").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.sec === "custom");
+  });
+}
+
+function updateCustomSpeedPace(rawVal) {
+  isCustomSpeedPaceActive = true;
+  let num = parseInt(rawVal, 10);
+  if (!isNaN(num)) {
+    num = Math.max(1, Math.min(300, num));
+    customSpeedPaceSec = num;
+    selectedSpeedPaceSec = num;
+  }
+  document.querySelectorAll(".speed-pace-btn").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.sec === "custom");
   });
 }
 
@@ -1559,6 +1599,15 @@ function toggleSpeedShuffle() {
 function confirmStartSpeedTest() {
   const deck = pendingSpeedDeck;
   if (!deck) return;
+
+  if (isCustomSpeedPaceActive) {
+    const customInput = document.getElementById("speed-custom-sec-input");
+    let customVal = customInput ? parseInt(customInput.value, 10) : customSpeedPaceSec;
+    if (isNaN(customVal) || customVal < 1) customVal = 15;
+    if (customVal > 300) customVal = 300;
+    customSpeedPaceSec = customVal;
+    selectedSpeedPaceSec = customVal;
+  }
 
   const totalAvail = deck.questions.length;
   const input = document.getElementById("speed-item-count-input");

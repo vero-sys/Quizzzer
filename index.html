@@ -119,7 +119,7 @@
       </button>
 
       <div class="sidebar-version-tag" style="margin-top: auto; text-align: center; padding: 12px 0 4px; font-size: 0.72rem; color: var(--text-muted); opacity: 0.75;">
-        v2.5.0 &bull; Local-First
+        v2.5.1 &bull; Local-First
       </div>
 
       <input type="file" id="backup-file-input" accept=".json" style="display: none;" onchange="handleBackupFileSelect(event)" />
@@ -1110,14 +1110,29 @@
             <strong style="display: block; font-size: 0.95rem;">4s Rapid</strong>
             <span style="font-size: 0.72rem; color: var(--text-muted);">Reflex drill</span>
           </button>
+
           <button type="button" class="mode-card-btn speed-pace-btn selected" data-sec="6" style="padding: 12px 8px;" onclick="selectSpeedPace(6)">
             <strong style="display: block; font-size: 0.95rem;">6s Optimal</strong>
             <span style="font-size: 0.72rem; color: var(--text-muted);">Border-fast</span>
           </button>
-          <button type="button" class="mode-card-btn speed-pace-btn" data-sec="9" style="padding: 12px 8px;" onclick="selectSpeedPace(9)">
-            <strong style="display: block; font-size: 0.95rem;">9s Deep</strong>
-            <span style="font-size: 0.72rem; color: var(--text-muted);">Long prompts</span>
-          </button>
+
+          <div class="mode-card-btn speed-pace-btn" id="speed-custom-pace-card" data-sec="custom" style="padding: 10px 8px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;" onclick="activateCustomSpeedPace()">
+            <div style="display: flex; align-items: center; justify-content: center; gap: 3px;">
+              <input
+                type="number"
+                id="speed-custom-sec-input"
+                min="1"
+                max="300"
+                value="15"
+                aria-label="Custom recall seconds"
+                style="width: 54px; padding: 3px 6px; font-size: 0.92rem; font-weight: 800; text-align: center; border-radius: 8px;"
+                onclick="event.stopPropagation(); activateCustomSpeedPace()"
+                oninput="updateCustomSpeedPace(this.value)"
+              />
+              <span style="font-size: 0.85rem; font-weight: 800;">s</span>
+            </div>
+            <span style="font-size: 0.72rem; color: var(--text-muted);">Custom</span>
+          </div>
         </div>
       </div>
 
