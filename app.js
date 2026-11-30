@@ -24,7 +24,7 @@ let pendingAuthCallback = null;
 let cachedDecks = [];
 let activeQuizInstance = null;
 let currentQuestionIdx = 0;
-let currentQuizMode = "device"; // "device" | "paper"
+let currentQuizMode = "device"; // "device" | "paper" | "speed"
 let pendingQuizForMode = null;
 let userAnswers = {};
 let visitedQuestions = new Set();
@@ -37,9 +37,23 @@ let isQuizShuffleEnabled = false;
 let isWeakSpotsDrillActive = false;
 let draggedItem = null;
 
+// Speed Test State Machine
+let pendingSpeedDeck = null;
+let selectedSpeedPaceSec = 6;
+let isSpeedShuffleEnabled = false;
+let speedTimerInterval = null;
+let isSpeedPaused = false;
+let isSpeedCardFlipped = false;
+let speedPhaseRemainingMs = 0;
+let speedPhaseTotalMs = 6000;
+let speedSessionStartedAt = 0;
+let speedSessionPausedAccumMs = 0;
+let speedLastPauseStartedAt = 0;
+let lastCompletedSpeedConfig = null;
+
 // Records & Table State
 let currentRecordsCache = [];
-let currentRecordsFilter = "all"; // "all" | "device" | "paper"
+let currentRecordsFilter = "all"; // "all" | "device" | "paper" | "speed"
 let currentSortColumn = "date"; // "title" | "date" | "score" | "accuracy"
 let currentSortOrder = "desc"; // "asc" | "desc"
 let currentActiveAttemptRecord = null;
@@ -70,11 +84,23 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+function formatDurationSeconds(totalSec) {
+  const sec = Math.max(0, Math.round(totalSec));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
 function initBackgroundRunner() {
   // Reserved for background interval utilities
 }
 
 function switchView(viewName) {
+  if (viewName !== "take") {
+    stopSpeedTimer();
+  }
+
   document.querySelectorAll(".view-panel").forEach((panel) => panel.classList.remove("active"));
   document.querySelectorAll(".nav-btn").forEach((btn) => btn.classList.remove("active"));
 
@@ -93,6 +119,8 @@ function switchView(viewName) {
 
   if (viewName === "board-exam") {
     renderBoardExamView();
+  } else if (viewName === "speed-test") {
+    renderSpeedTestView();
   }
 
   closeSidebar();
@@ -100,36 +128,39 @@ function switchView(viewName) {
 }
 
 function updateDashboardMetrics() {
-  let totalDecksCount = cachedDecks.length;
-  if (!totalDecksCount) {
-    try {
-      totalDecksCount = JSON.parse(localStorage.getItem("quizzes") || "[]").filter((d) => d.isActive !== false).length;
-    } catch {
-      totalDecksCount = 0;
-    }
+  let totalDecksCount = 0;
+  try {
+    totalDecksCount = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
+      (d) => d.isActive !== false && d.deckMode !== "speed"
+    ).length;
+  } catch {
+    totalDecksCount = 0;
   }
 
-  let records = [];
+  let allRecords = [];
   try {
-    records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+    allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
   } catch {
-    records = [];
+    allRecords = [];
   }
+
+  // Exclude speed test duration logs and ungraded pending-recheck entries from accuracy averages
+  const gradedRecords = allRecords.filter((r) => r.mode !== "speed" && !r.isPendingRecheck);
 
   const elDecks = document.getElementById("dash-total-decks");
   const elAttempts = document.getElementById("dash-total-attempts");
   const elAccuracy = document.getElementById("dash-avg-accuracy");
 
   if (elDecks) elDecks.innerText = totalDecksCount;
-  if (elAttempts) elAttempts.innerText = records.length;
+  if (elAttempts) elAttempts.innerText = allRecords.length;
 
   if (elAccuracy) {
-    if (records.length === 0) {
+    if (gradedRecords.length === 0) {
       elAccuracy.innerText = "0%";
     } else {
       let sum = 0;
       let valid = 0;
-      records.forEach((r) => {
+      gradedRecords.forEach((r) => {
         let val = NaN;
         if (r.percentage !== undefined && r.percentage !== null) {
           val = parseFloat(String(r.percentage).replace("%", ""));
@@ -145,7 +176,7 @@ function updateDashboardMetrics() {
     }
   }
 
-  calculateRecordsStatistics(records);
+  calculateRecordsStatistics(gradedRecords);
 }
 
 /* --------------------------------------------------------------------------
@@ -372,7 +403,7 @@ function getMistakeBank() {
     try {
       const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
       records.forEach((rec) => {
-        if (rec.isBoardExam) return;
+        if (rec.isBoardExam || rec.mode === "speed" || rec.isPendingRecheck) return;
         if (!rec.questions || !Array.isArray(rec.mistakenIndices)) return;
         rec.mistakenIndices.forEach((idx) => {
           const q = rec.questions[idx];
@@ -485,7 +516,7 @@ function renderWeakSpotsBanner() {
 }
 
 function recalculateMistakeBankFromRecords() {
-  if (!confirm("This will rebuild your Mistake Bank exclusively from your regular saved Attempt Records (excluding Board Exams).\n\nContinue?")) {
+  if (!confirm("This will rebuild your Mistake Bank exclusively from your regular saved Attempt Records (excluding Board Exams & Speed Tests).\n\nContinue?")) {
     return;
   }
 
@@ -496,7 +527,7 @@ function recalculateMistakeBankFromRecords() {
     const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
 
     records.forEach((rec) => {
-      if (rec.isBoardExam) return;
+      if (rec.isBoardExam || rec.mode === "speed" || rec.isPendingRecheck) return;
       if (!rec.questions || !Array.isArray(rec.mistakenIndices)) return;
 
       rec.mistakenIndices.forEach((idx) => {
@@ -567,7 +598,7 @@ function launchWeakSpotsDrill() {
 }
 
 /* --------------------------------------------------------------------------
-   7. QUIZ LIBRARY, SUBJECT FRAMES & THEME ACCENTS
+   7. QUIZ LIBRARY, SUBJECT FRAMES & THEME ACCENTS (SLOW VS SPEED)
    -------------------------------------------------------------------------- */
 function isDeckNew(uploadedAtStr, daysThreshold = 3) {
   if (!uploadedAtStr) return false;
@@ -611,44 +642,41 @@ function getSubjectColor(subjectName, deckColorAccent = null) {
   return "#2563eb";
 }
 
-async function renderQuizList() {
-  const container = document.getElementById("available-quiz-list");
-  if (!container) return;
-
-  const rawStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
-  cachedDecks = rawStored.filter((deck) => deck.isActive !== false);
-
-  populateEditQuizDropdown();
-  populateUploadSubjectDatalist();
-  updateDashboardMetrics();
-  renderWeakSpotsBanner();
-  if (document.getElementById("view-board-exam")?.classList.contains("active")) {
-    renderBoardExamView();
-  }
+function buildSubjectDecksHTML(container, decksList, isSpeedTab = false) {
   container.innerHTML = "";
 
-  if (cachedDecks.length === 0) {
-    container.innerHTML = `<p style="color: var(--text-muted); font-size: 0.9rem; padding: 12px 0;">No quizzes found in library. Upload or create one to get started.</p>`;
+  if (decksList.length === 0) {
+    container.innerHTML = isSpeedTab
+      ? `<p style="color: var(--text-muted); font-size: 0.9rem; padding: 12px 0;">No Speed Test decks yet. Import or build a deck tagged <strong>Speed</strong>, or move an existing deck from Library.</p>`
+      : `<p style="color: var(--text-muted); font-size: 0.9rem; padding: 12px 0;">No quizzes found in library. Upload or create one to get started.</p>`;
     return;
   }
 
   const subjectsMap = {};
-  cachedDecks.forEach((deck) => {
+  decksList.forEach((deck) => {
     const subj = deck.subject || "General";
     if (!subjectsMap[subj]) subjectsMap[subj] = [];
     subjectsMap[subj].push(deck);
   });
 
+  const prefix = isSpeedTab ? "speed-subject-frame" : "subject-frame";
+
   Object.keys(subjectsMap).forEach((subjectName) => {
     const decks = subjectsMap[subjectName];
-    const safeSubjId = encodeURIComponent(subjectName).replace(/%/g, "_");
+    const safeSubjId = `${prefix}-${encodeURIComponent(subjectName).replace(/%/g, "_")}`;
     const subjectColor = getSubjectColor(subjectName);
 
     const frame = document.createElement("div");
     frame.className = "subject-frame";
-    frame.id = `subject-frame-${safeSubjId}`;
+    frame.id = safeSubjId;
     frame.dataset.subject = subjectName;
     frame.style.setProperty("--subj-accent", subjectColor);
+
+    const boardExamHeaderBtn = isSpeedTab
+      ? ""
+      : `<button type="button" class="btn-subject-board-exam" onclick="event.stopPropagation(); launchSubjectBoardExam('${encodeURIComponent(subjectName)}')" title="Take balanced Board Exam across all decks in ${escapeHtml(subjectName)}">
+           <span>🎓 Board Exam</span>
+         </button>`;
 
     frame.innerHTML = `
       <div class="subject-frame-header">
@@ -660,9 +688,7 @@ async function renderQuizList() {
         </div>
 
         <div class="subject-header-actions" style="display: flex; align-items: center; gap: 8px;">
-          <button type="button" class="btn-subject-board-exam" onclick="event.stopPropagation(); launchSubjectBoardExam('${encodeURIComponent(subjectName)}')" title="Take balanced Board Exam across all decks in ${escapeHtml(subjectName)}">
-            <span>🎓 Board Exam</span>
-          </button>
+          ${boardExamHeaderBtn}
 
           <button type="button" class="btn-subject-theme" onclick="event.stopPropagation(); openSubjectColorModal('${encodeURIComponent(subjectName)}')">
             <span>🎨 Color</span>
@@ -688,6 +714,25 @@ async function renderQuizList() {
       card.dataset.id = quiz.id;
       card.dataset.subject = subjectName;
 
+      const startBtnHtml = isSpeedTab
+        ? `<button class="btn btn-start-quiz" type="button" onclick="openSpeedLaunchModal('${quiz.id}')">⚡ Start Speed</button>`
+        : `<button class="btn btn-start-quiz" type="button" onclick="launchQuizById('${quiz.id}')">Start Quiz</button>`;
+
+      const moveModeMenuBtn = isSpeedTab
+        ? `<button type="button" onclick="toggleDeckModeTag('${quiz.id}', 'slow')">📚 Move to Normal Library</button>`
+        : `<button type="button" onclick="toggleDeckModeTag('${quiz.id}', 'speed')">⚡ Move to Speed Test</button>`;
+
+      const iconSvg = isSpeedTab
+        ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+             <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+           </svg>`
+        : `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+             <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+             <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+           </svg>`;
+
+      const itemNoun = isSpeedTab ? "Cards" : "Questions";
+
       card.innerHTML = `
         <div class="quiz-drag-handle" title="Drag to reorder">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -698,10 +743,7 @@ async function renderQuizList() {
         </div>
 
         <div class="deck-icon-tile">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
-            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
-          </svg>
+          ${iconSvg}
         </div>
 
         <div class="quiz-card-info">
@@ -709,12 +751,12 @@ async function renderQuizList() {
             <strong>${escapeHtml(quiz.title)}</strong>${newBadgeHtml}
           </div>
           <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;">
-            ${quiz.totalQuestions} Questions &bull; Added on ${quiz.uploadedAt}
+            ${quiz.totalQuestions} ${itemNoun} &bull; Added on ${quiz.uploadedAt}
           </p>
         </div>
 
         <div class="quiz-card-actions">
-          <button class="btn btn-start-quiz" type="button" onclick="launchQuizById('${quiz.id}')">Start Quiz</button>
+          ${startBtnHtml}
           <button class="btn-deck-report" type="button" onclick="openDeckReportModal('${quiz.id}')" title="View Deck Report & Statistics" aria-label="View Deck Report">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <line x1="18" y1="20" x2="18" y2="10"></line>
@@ -727,6 +769,7 @@ async function renderQuizList() {
             <button class="menu-trigger-btn" type="button" onclick="toggleCardMenu(event, '${quiz.id}')" title="More options" aria-label="More options">&#8942;</button>
             <div class="card-menu-dropdown" id="card-menu-${quiz.id}">
               <button type="button" onclick="openDeckReportModal('${quiz.id}')">📊 Report Data</button>
+              ${moveModeMenuBtn}
               <button class="btn-menu-rename" type="button" onclick="openRenameModal('${quiz.id}', '${encodeURIComponent(quiz.title)}')">✏️ Rename</button>
               <button class="btn-menu-rename" type="button" onclick="openCategorizeModal('${quiz.id}')">📁 Change Subject</button>
               <button type="button" onclick="exportQuizDeckToPDF('${quiz.id}')">📄 Export as PDF</button>
@@ -742,6 +785,113 @@ async function renderQuizList() {
 
     container.appendChild(frame);
   });
+}
+
+async function renderQuizList() {
+  const container = document.getElementById("available-quiz-list");
+  if (!container) return;
+
+  const rawStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const allActive = rawStored.filter((deck) => deck.isActive !== false);
+  cachedDecks = allActive.filter((deck) => deck.deckMode !== "speed");
+
+  populateEditQuizDropdown();
+  populateUploadSubjectDatalist();
+  updateDashboardMetrics();
+  renderWeakSpotsBanner();
+
+  if (document.getElementById("view-board-exam")?.classList.contains("active")) {
+    renderBoardExamView();
+  }
+  if (document.getElementById("view-speed-test")?.classList.contains("active")) {
+    renderSpeedTestView();
+  }
+
+  buildSubjectDecksHTML(container, cachedDecks, false);
+}
+
+async function toggleDeckModeTag(quizId, targetMode) {
+  document.querySelectorAll(".card-menu-dropdown").forEach((d) => d.classList.remove("show"));
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const target = stored.find((q) => q.id === quizId);
+  if (!target) return;
+
+  target.deckMode = targetMode === "speed" ? "speed" : "slow";
+  localStorage.setItem("quizzes", JSON.stringify(stored));
+
+  await renderQuizList();
+  renderSpeedTestView();
+  updateDashboardMetrics();
+}
+
+function renderSpeedTestView() {
+  const rawStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const speedDecks = rawStored.filter(
+    (deck) => deck.isActive !== false && deck.deckMode === "speed"
+  );
+  const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const speedRecords = allRecords.filter((r) => r.mode === "speed");
+
+  // 1. Speed Test KPI Strip
+  const kpiEl = document.getElementById("speed-test-kpis");
+  if (kpiEl) {
+    const totalCardsPool = speedDecks.reduce((acc, d) => acc + (d.questions ? d.questions.length : 0), 0);
+    const totalCardsCompleted = speedRecords.reduce((acc, r) => {
+      const m = String(r.score || "").match(/^(\d+)/);
+      return acc + (m ? parseInt(m[1], 10) : 0);
+    }, 0);
+    const totalTimeSec = speedRecords.reduce((acc, r) => acc + (Number(r.durationSec) || 0), 0);
+
+    kpiEl.innerHTML = `
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Speed Decks</span>
+        <span class="report-kpi-val">${speedDecks.length}</span>
+        <span class="report-kpi-sub">${totalCardsPool} total flashcards</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Completed Runs</span>
+        <span class="report-kpi-val" style="color: var(--primary);">${speedRecords.length}</span>
+        <span class="report-kpi-sub">${totalCardsCompleted} total cards drilled</span>
+      </div>
+      <div class="report-kpi-box">
+        <span class="report-kpi-label">Total Drill Time</span>
+        <span class="report-kpi-val">${formatDurationSeconds(totalTimeSec)}</span>
+        <span class="report-kpi-sub">Cumulative active recall</span>
+      </div>
+    `;
+  }
+
+  // 2. Render Segregated Speed Decks
+  const listEl = document.getElementById("speed-quiz-list");
+  if (listEl) {
+    buildSubjectDecksHTML(listEl, speedDecks, true);
+  }
+
+  // 3. Render Speed Test Run History Table
+  const tbody = document.getElementById("speed-history-body");
+  if (tbody) {
+    if (speedRecords.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">No Speed Test runs logged yet.</td></tr>`;
+    } else {
+      tbody.innerHTML = speedRecords
+        .map((r, idx) => {
+          const recordId = r.id || `rec_${idx}`;
+          const timeLabel = r.durationSec !== undefined ? formatDurationSeconds(r.durationSec) : escapeHtml(r.percentage || "--");
+          return `
+            <tr onclick="if(!event.target.closest('button')) openFullAttemptReview('${recordId}', 'speed-test')">
+              <td><strong>⚡ ${escapeHtml(r.title)}</strong></td>
+              <td>${escapeHtml(r.date)}</td>
+              <td><strong>${escapeHtml(r.score)}</strong> Cards</td>
+              <td><span style="color: var(--primary); font-weight: 800;">${timeLabel}</span></td>
+              <td style="text-align: center;">
+                <button class="btn btn-danger" style="padding: 5px 12px; font-size: 0.8rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+  }
 }
 
 function filterQuizzesRealtime(query) {
@@ -776,8 +926,8 @@ function filterQuizzesRealtime(query) {
   });
 }
 
-function toggleSubjectCollapse(safeSubjId) {
-  const frame = document.getElementById(`subject-frame-${safeSubjId}`);
+function toggleSubjectCollapse(fullFrameId) {
+  const frame = document.getElementById(fullFrameId);
   if (!frame) return;
 
   const isCollapsed = frame.classList.toggle("is-collapsed");
@@ -870,16 +1020,17 @@ function attachDragEvents(card) {
 }
 
 async function saveReorderedDeckSequence(subjectName) {
-  const listEl = document.querySelector(`.subject-quiz-list[data-subject="${subjectName}"]`);
-  if (!listEl) return;
-
-  const cardElements = Array.from(listEl.querySelectorAll(".quiz-card"));
+  const allStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const cardElements = Array.from(
+    document.querySelectorAll(`.subject-quiz-list[data-subject="${subjectName}"] .quiz-card`)
+  );
   cardElements.forEach((el, index) => {
     const deckId = el.dataset.id;
-    const target = cachedDecks.find((d) => d.id === deckId);
+    const target = allStored.find((d) => d.id === deckId);
     if (target) target.sortOrder = index;
   });
-  localStorage.setItem("quizzes", JSON.stringify(cachedDecks));
+  localStorage.setItem("quizzes", JSON.stringify(allStored));
+  cachedDecks = allStored.filter((d) => d.isActive !== false && d.deckMode !== "speed");
 }
 
 // Rename, Categorize, Delete & Color Modals
@@ -899,7 +1050,8 @@ function openRenameModal(quizId, encodedTitle) {
   const titleInput = document.getElementById("rename-quiz-input");
   titleInput.value = decodedTitle;
 
-  const targetQuiz = (cachedDecks || []).find((q) => q.id === quizId);
+  const allStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const targetQuiz = allStored.find((q) => q.id === quizId);
   const subjectInput = document.getElementById("rename-quiz-subject");
   if (subjectInput) subjectInput.value = targetQuiz ? (targetQuiz.subject || "General") : "General";
 
@@ -932,13 +1084,6 @@ async function saveQuizRename() {
     localStorage.setItem("quizzes", JSON.stringify(stored));
   }
 
-  const targetCached = (cachedDecks || []).find((q) => q.id === quizId);
-  if (targetCached) {
-    targetCached.title = newTitle;
-    targetCached.subject = newSubject;
-    targetCached.colorAccent = newColor;
-  }
-
   closeRenameModal();
   await renderQuizList();
   populateEditQuizDropdown();
@@ -947,7 +1092,8 @@ async function saveQuizRename() {
 
 function openCategorizeModal(quizId) {
   document.querySelectorAll(".card-menu-dropdown").forEach((d) => d.classList.remove("show"));
-  const targetQuiz = (cachedDecks || []).find((q) => q.id === quizId);
+  const allStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const targetQuiz = allStored.find((q) => q.id === quizId);
   if (!targetQuiz) return;
 
   document.getElementById("categorize-quiz-id").value = quizId;
@@ -956,7 +1102,9 @@ function openCategorizeModal(quizId) {
   const currentSubject = targetQuiz.subject || "General";
 
   input.value = currentSubject;
-  const uniqueSubjects = Array.from(new Set((cachedDecks || []).map((d) => d.subject || "General")));
+  const uniqueSubjects = Array.from(
+    new Set(allStored.filter((d) => d.isActive !== false).map((d) => d.subject || "General"))
+  );
 
   select.innerHTML = '<option value="">-- Choose Existing Subject --</option>';
   uniqueSubjects.forEach((subj) => {
@@ -991,9 +1139,6 @@ async function saveSubjectCategorization() {
     target.subject = newSubject;
     localStorage.setItem("quizzes", JSON.stringify(stored));
   }
-
-  const cachedTarget = (cachedDecks || []).find((q) => q.id === quizId);
-  if (cachedTarget) cachedTarget.subject = newSubject;
 
   closeCategorizeModal();
   await renderQuizList();
@@ -1075,7 +1220,8 @@ async function saveSubjectColor() {
 
 function openDeckColorModal(quizId) {
   document.querySelectorAll(".card-menu-dropdown").forEach((d) => d.classList.remove("show"));
-  const target = (cachedDecks || []).find((q) => q.id === quizId);
+  const allStored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const target = allStored.find((q) => q.id === quizId);
   if (!target) return;
 
   document.getElementById("color-modal-quiz-id").value = quizId;
@@ -1130,19 +1276,16 @@ async function saveDeckColorModal() {
     localStorage.setItem("quizzes", JSON.stringify(stored));
   }
 
-  const cachedTarget = (cachedDecks || []).find((q) => q.id === quizId);
-  if (cachedTarget) cachedTarget.colorAccent = chosenColor;
-
   closeDeckColorModal();
   await renderQuizList();
 }
 
 /* --------------------------------------------------------------------------
-   8. BALANCED BOARD EXAM SAMPLING & LAUNCHERS
+   8. BALANCED BOARD EXAM SAMPLING & LAUNCHERS (SLOW DECKS ONLY)
    -------------------------------------------------------------------------- */
 function sampleBalancedQuestionsFromDecks(decks, targetCount) {
   const activeDecks = (decks || []).filter(
-    (d) => Array.isArray(d.questions) && d.questions.length > 0
+    (d) => Array.isArray(d.questions) && d.questions.length > 0 && d.deckMode !== "speed"
   );
   if (activeDecks.length === 0) return [];
 
@@ -1255,13 +1398,14 @@ function launchSubjectBoardExam(encodedSubjectName) {
   const subjectDecks = stored.filter(
     (d) =>
       d.isActive !== false &&
+      d.deckMode !== "speed" &&
       (d.subject || "General").trim().toLowerCase() === subjectName.trim().toLowerCase() &&
       Array.isArray(d.questions) &&
       d.questions.length > 0
   );
 
   if (subjectDecks.length === 0) {
-    alert(`No active questions available under "${subjectName}".`);
+    alert(`No active standard decks available under "${subjectName}".`);
     return;
   }
 
@@ -1283,7 +1427,7 @@ function launchSubjectBoardExam(encodedSubjectName) {
 
   configureAndOpenModeModal({
     modalTitle: `🎓 ${subjectName} — Board Exam`,
-    modalSubtitle: "Balanced stratified sampling across all decks in this subject.",
+    modalSubtitle: "Balanced stratified sampling across all standard decks in this subject.",
     totalAvailable: totalPool,
     defaultCount: Math.min(totalPool, 50),
     shuffleDefault: true,
@@ -1294,11 +1438,15 @@ function launchSubjectBoardExam(encodedSubjectName) {
 function launchComprehensiveBoardExam() {
   const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
   const activeDecks = stored.filter(
-    (d) => d.isActive !== false && Array.isArray(d.questions) && d.questions.length > 0
+    (d) =>
+      d.isActive !== false &&
+      d.deckMode !== "speed" &&
+      Array.isArray(d.questions) &&
+      d.questions.length > 0
   );
 
   if (activeDecks.length === 0) {
-    alert("No active decks with questions found in your library.");
+    alert("No active standard decks with questions found in your library.");
     return;
   }
 
@@ -1320,7 +1468,7 @@ function launchComprehensiveBoardExam() {
 
   configureAndOpenModeModal({
     modalTitle: "🎓 Comprehensive Board Exam",
-    modalSubtitle: "Balanced cross-subject simulation across every active deck in your library.",
+    modalSubtitle: "Balanced cross-subject simulation across every standard deck in your library.",
     totalAvailable: totalPool,
     defaultCount: Math.min(totalPool, 100),
     shuffleDefault: true,
@@ -1329,7 +1477,404 @@ function launchComprehensiveBoardExam() {
 }
 
 /* --------------------------------------------------------------------------
-   9. QUIZ EXECUTION ENGINE & FLOATING QUESTION MATRIX
+   9. SPEED TEST LAUNCHER, COUNTDOWN STATE MACHINE & FLOATER OVERRIDES
+   -------------------------------------------------------------------------- */
+function openSpeedLaunchModal(quizId) {
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const deck = stored.find((q) => q.id === quizId && q.isActive !== false);
+  if (!deck || !Array.isArray(deck.questions) || deck.questions.length === 0) {
+    alert("This Speed Test deck has no cards.");
+    return;
+  }
+
+  pendingSpeedDeck = JSON.parse(JSON.stringify(deck));
+  const total = deck.questions.length;
+
+  const titleEl = document.getElementById("speed-launch-title");
+  if (titleEl) titleEl.innerText = `⚡ ${deck.title}`;
+
+  const input = document.getElementById("speed-item-count-input");
+  const slider = document.getElementById("speed-item-range-slider");
+  const hint = document.getElementById("speed-total-hint");
+
+  if (input && slider) {
+    input.min = 1;
+    input.max = total;
+    input.value = total;
+    slider.min = 1;
+    slider.max = total;
+    slider.value = total;
+    if (hint) hint.innerText = `(max ${total} cards)`;
+  }
+
+  selectSpeedPace(selectedSpeedPaceSec || 6);
+  isSpeedShuffleEnabled = false;
+  const shufBtn = document.getElementById("btn-speed-toggle-shuffle");
+  const shufLbl = document.getElementById("speed-shuffle-btn-text");
+  if (shufBtn) shufBtn.classList.remove("selected");
+  if (shufLbl) shufLbl.innerText = "Card Order: Normal";
+
+  const modal = document.getElementById("speed-launch-modal");
+  if (modal) modal.style.display = "flex";
+}
+
+function closeSpeedLaunchModal() {
+  pendingSpeedDeck = null;
+  const modal = document.getElementById("speed-launch-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function selectSpeedPace(seconds) {
+  selectedSpeedPaceSec = Number(seconds) || 6;
+  document.querySelectorAll(".speed-pace-btn").forEach((btn) => {
+    btn.classList.toggle("selected", Number(btn.dataset.sec) === selectedSpeedPaceSec);
+  });
+}
+
+function syncSpeedSliderFromInput(val) {
+  const slider = document.getElementById("speed-item-range-slider");
+  if (!slider) return;
+  let num = parseInt(val, 10);
+  const max = parseInt(slider.max, 10);
+  if (isNaN(num) || num < 1) num = 1;
+  if (num > max) num = max;
+  slider.value = num;
+}
+
+function syncSpeedInputFromSlider(val) {
+  const input = document.getElementById("speed-item-count-input");
+  if (input) input.value = val;
+}
+
+function toggleSpeedShuffle() {
+  isSpeedShuffleEnabled = !isSpeedShuffleEnabled;
+  const btn = document.getElementById("btn-speed-toggle-shuffle");
+  const lbl = document.getElementById("speed-shuffle-btn-text");
+  if (btn) btn.classList.toggle("selected", isSpeedShuffleEnabled);
+  if (lbl) {
+    lbl.innerText = isSpeedShuffleEnabled ? "Card Order: Shuffled 🔀" : "Card Order: Normal";
+  }
+}
+
+function confirmStartSpeedTest() {
+  const deck = pendingSpeedDeck;
+  if (!deck) return;
+
+  const totalAvail = deck.questions.length;
+  const input = document.getElementById("speed-item-count-input");
+  let count = totalAvail;
+  if (input) {
+    const parsed = parseInt(input.value, 10);
+    if (!isNaN(parsed) && parsed >= 1 && parsed <= totalAvail) {
+      count = parsed;
+    }
+  }
+
+  closeSpeedLaunchModal();
+
+  // Strictly capped at deck's available length
+  let cards = deck.questions.slice(0, Math.min(count, totalAvail));
+  if (isSpeedShuffleEnabled) {
+    cards = shuffleArray(cards);
+  }
+
+  const sessionDeck = {
+    ...deck,
+    totalQuestions: cards.length,
+    questions: cards,
+    speedPaceSec: selectedSpeedPaceSec,
+  };
+
+  lastCompletedSpeedConfig = {
+    deckId: deck.id,
+    count: cards.length,
+    paceSec: selectedSpeedPaceSec,
+    shuffled: isSpeedShuffleEnabled,
+  };
+
+  switchView("take");
+  startQuizSession(sessionDeck, "speed");
+}
+
+function restartLastSpeedDrill() {
+  if (!lastCompletedSpeedConfig) return;
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]");
+  const deck = stored.find((q) => q.id === lastCompletedSpeedConfig.deckId && q.isActive !== false);
+  if (!deck || !Array.isArray(deck.questions) || deck.questions.length === 0) return;
+
+  const cap = Math.min(lastCompletedSpeedConfig.count, deck.questions.length);
+  let cards = deck.questions.slice(0, cap);
+  if (lastCompletedSpeedConfig.shuffled) {
+    cards = shuffleArray(cards);
+  }
+
+  const sessionDeck = {
+    ...deck,
+    totalQuestions: cards.length,
+    questions: cards,
+    speedPaceSec: lastCompletedSpeedConfig.paceSec,
+  };
+
+  switchView("take");
+  startQuizSession(sessionDeck, "speed");
+}
+
+function stopSpeedTimer() {
+  if (speedTimerInterval) {
+    clearInterval(speedTimerInterval);
+    speedTimerInterval = null;
+  }
+}
+
+function updateSpeedPlayPauseUI() {
+  const btn = document.getElementById("btn-speed-play-pause");
+  const badge = document.getElementById("speed-phase-badge");
+  if (btn) {
+    btn.innerText = isSpeedPaused ? "▶ Play" : "⏸ Pause";
+  }
+  if (badge) {
+    if (isSpeedPaused) {
+      badge.innerText = "⏸ Paused";
+      badge.classList.add("is-paused");
+    } else {
+      badge.classList.remove("is-paused");
+      badge.innerText = isSpeedCardFlipped ? "✓ Answer Reveal" : "⚡ Recall Phase";
+    }
+  }
+}
+
+function toggleSpeedPlayPause() {
+  if (currentQuizMode !== "speed" || !activeQuizInstance) return;
+
+  if (!isSpeedPaused) {
+    isSpeedPaused = true;
+    speedLastPauseStartedAt = Date.now();
+    stopSpeedTimer();
+    updateSpeedPlayPauseUI();
+  } else {
+    isSpeedPaused = false;
+    if (speedLastPauseStartedAt > 0) {
+      speedSessionPausedAccumMs += Date.now() - speedLastPauseStartedAt;
+      speedLastPauseStartedAt = 0;
+    }
+    updateSpeedPlayPauseUI();
+    runSpeedTicker();
+  }
+}
+
+function startSpeedCardCycle(forceResume = false) {
+  if (currentQuizMode !== "speed" || !activeQuizInstance) return;
+
+  // Next / Previous / Matrix Jump always overrides pause state
+  if (forceResume && isSpeedPaused) {
+    isSpeedPaused = false;
+    if (speedLastPauseStartedAt > 0) {
+      speedSessionPausedAccumMs += Date.now() - speedLastPauseStartedAt;
+      speedLastPauseStartedAt = 0;
+    }
+  }
+
+  stopSpeedTimer();
+  isSpeedCardFlipped = false;
+
+  const cardInner = document.getElementById("speed-flashcard-inner");
+  if (cardInner) cardInner.classList.remove("is-flipped");
+
+  const fillEl = document.getElementById("speed-countdown-fill");
+  const badgeEl = document.getElementById("speed-phase-badge");
+  if (fillEl) {
+    fillEl.classList.remove("is-reveal");
+    fillEl.style.width = "100%";
+  }
+  if (badgeEl) {
+    badgeEl.classList.remove("is-reveal");
+  }
+
+  const recallSec = Number(activeQuizInstance.speedPaceSec) || 6;
+  speedPhaseTotalMs = recallSec * 1000;
+  speedPhaseRemainingMs = speedPhaseTotalMs;
+
+  updateSpeedCountdownDisplay();
+  updateSpeedPlayPauseUI();
+
+  if (!isSpeedPaused) {
+    runSpeedTicker();
+  }
+}
+
+function flipSpeedCardToBack() {
+  if (currentQuizMode !== "speed" || !activeQuizInstance) return;
+
+  isSpeedCardFlipped = true;
+  const cardInner = document.getElementById("speed-flashcard-inner");
+  if (cardInner) cardInner.classList.add("is-flipped");
+
+  const fillEl = document.getElementById("speed-countdown-fill");
+  const badgeEl = document.getElementById("speed-phase-badge");
+  if (fillEl) {
+    fillEl.classList.add("is-reveal");
+    fillEl.style.width = "100%";
+  }
+  if (badgeEl) {
+    badgeEl.classList.add("is-reveal");
+  }
+
+  // Reveal window: 3.5 seconds before auto-advancing to next card
+  speedPhaseTotalMs = 3500;
+  speedPhaseRemainingMs = speedPhaseTotalMs;
+  updateSpeedCountdownDisplay();
+  updateSpeedPlayPauseUI();
+}
+
+function flipSpeedCardManual() {
+  if (currentQuizMode !== "speed" || !activeQuizInstance) return;
+  if (!isSpeedCardFlipped) {
+    flipSpeedCardToBack();
+  } else {
+    advanceSpeedCardOrFinish();
+  }
+}
+
+function advanceSpeedCardOrFinish() {
+  if (!activeQuizInstance || !activeQuizInstance.questions) return;
+  const total = activeQuizInstance.questions.length;
+  if (currentQuestionIdx < total - 1) {
+    currentQuestionIdx++;
+    renderActiveQuestion();
+    startSpeedCardCycle(false);
+  } else {
+    completeSpeedTestSession();
+  }
+}
+
+function updateSpeedCountdownDisplay() {
+  const fillEl = document.getElementById("speed-countdown-fill");
+  const textEl = document.getElementById("speed-timer-text");
+  const pct = speedPhaseTotalMs > 0 ? Math.max(0, Math.min(100, (speedPhaseRemainingMs / speedPhaseTotalMs) * 100)) : 0;
+  if (fillEl) fillEl.style.width = `${pct}%`;
+  if (textEl) textEl.innerText = `${(Math.max(0, speedPhaseRemainingMs) / 1000).toFixed(1)}s`;
+}
+
+function runSpeedTicker() {
+  stopSpeedTimer();
+  let lastTick = Date.now();
+
+  speedTimerInterval = setInterval(() => {
+    if (isSpeedPaused || currentQuizMode !== "speed" || !activeQuizInstance) {
+      lastTick = Date.now();
+      return;
+    }
+
+    const now = Date.now();
+    const delta = now - lastTick;
+    lastTick = now;
+    speedPhaseRemainingMs -= delta;
+
+    if (speedPhaseRemainingMs <= 0) {
+      if (!isSpeedCardFlipped) {
+        flipSpeedCardToBack();
+      } else {
+        advanceSpeedCardOrFinish();
+      }
+    } else {
+      updateSpeedCountdownDisplay();
+    }
+  }, 80);
+}
+
+function completeSpeedTestSession() {
+  stopSpeedTimer();
+  if (!activeQuizInstance || !activeQuizInstance.questions) return;
+
+  const totalCards = activeQuizInstance.questions.length;
+  if (isSpeedPaused && speedLastPauseStartedAt > 0) {
+    speedSessionPausedAccumMs += Date.now() - speedLastPauseStartedAt;
+    speedLastPauseStartedAt = 0;
+  }
+  isSpeedPaused = false;
+
+  const elapsedMs = Math.max(1000, Date.now() - speedSessionStartedAt - speedSessionPausedAccumMs);
+  const totalSeconds = Math.max(1, Math.round(elapsedMs / 1000));
+  const formattedTime = formatDurationSeconds(totalSeconds);
+  const avgPace = (totalSeconds / Math.max(1, totalCards)).toFixed(1);
+
+  const flaggedArray = Array.from(flaggedQuestions).map((n) => Number(n));
+  const syntheticAnswers = {};
+  activeQuizInstance.questions.forEach((q, idx) => {
+    syntheticAnswers[idx] = q.answer ? q.answer.toLowerCase() : "a";
+  });
+
+  const record = {
+    id: "rec_" + Date.now(),
+    deckId: activeQuizInstance.id,
+    title: activeQuizInstance.title,
+    subject: activeQuizInstance.subject || "General",
+    date: new Date().toISOString().split("T")[0],
+    score: `${totalCards} / ${totalCards}`,
+    percentage: formattedTime,
+    durationSec: totalSeconds,
+    mode: "speed",
+    mistakesCount: 0,
+    mistakenIndices: [],
+    flaggedIndices: flaggedArray,
+    questions: activeQuizInstance.questions,
+    userAnswers: syntheticAnswers,
+  };
+
+  try {
+    const localRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+    localRecords.unshift(record);
+    localStorage.setItem("quiz_records", JSON.stringify(localRecords));
+    currentRecordsCache = localRecords;
+  } catch (err) {
+    console.error("Failed to save Speed Test record:", err);
+  }
+
+  const reviewItems = activeQuizInstance.questions.map((q, idx) => ({
+    ...q,
+    originalIndex: idx,
+    isCorrect: true,
+    isFlagged: flaggedQuestions.has(idx),
+    chosenAnswer: q.answer || "a",
+  }));
+
+  currentSummaryReviewItems = reviewItems;
+  updateSummaryFilterPillCounts(reviewItems);
+  filterSummaryReview("all");
+
+  // Configure Summary Card for Speed Test
+  const sumTitle = document.getElementById("summary-heading-title");
+  const sumSub = document.getElementById("summary-heading-subtitle");
+  const scoreDisplay = document.getElementById("result-score-display");
+  const speedStrip = document.getElementById("speed-summary-metrics");
+  const restartBtn = document.getElementById("btn-speed-restart");
+  const backBtn = document.getElementById("btn-summary-back");
+
+  if (sumTitle) sumTitle.innerText = "⚡ Speed Drill Completed!";
+  if (sumSub) sumSub.innerText = "Session logged to Attempt Records & Speed Test History.";
+  if (scoreDisplay) scoreDisplay.innerText = `${totalCards} / ${totalCards} Cards • ${formattedTime}`;
+  if (speedStrip) {
+    speedStrip.style.display = "grid";
+    document.getElementById("speed-sum-cards").innerText = `${totalCards} / ${totalCards}`;
+    document.getElementById("speed-sum-time").innerText = formattedTime;
+    document.getElementById("speed-sum-pace").innerText = `${avgPace}s`;
+  }
+  if (restartBtn) restartBtn.style.display = "inline-flex";
+  if (backBtn) backBtn.innerText = "Back to Speed Decks";
+
+  closeQuestionMatrix();
+  const runner = document.getElementById("quiz-active-runner");
+  const summary = document.getElementById("quiz-result-summary");
+  if (runner) runner.style.display = "none";
+  if (summary) summary.style.display = "block";
+
+  updateRecordFilterCounts(currentRecordsCache);
+  renderFilteredRecordsRows();
+  updateDashboardMetrics();
+}
+
+/* --------------------------------------------------------------------------
+   10. QUIZ EXECUTION ENGINE & FLOATING QUESTION MATRIX
    -------------------------------------------------------------------------- */
 function launchQuizById(quizId) {
   const quiz = (cachedDecks || []).find((q) => q.id === quizId);
@@ -1433,6 +1978,7 @@ function closeQuizModeModal() {
 }
 
 function startQuizSession(quiz, mode = "device") {
+  stopSpeedTimer();
   document.querySelector(".app-container")?.classList.add("quiz-focus-mode");
   activeQuizInstance = quiz;
   currentQuizMode = mode;
@@ -1440,6 +1986,42 @@ function startQuizSession(quiz, mode = "device") {
   flaggedQuestions.clear();
   visitedQuestions.clear();
   userAnswers = {};
+
+  const isSpeed = mode === "speed";
+  if (isSpeed) {
+    isSpeedPaused = false;
+    isSpeedCardFlipped = false;
+    speedSessionStartedAt = Date.now();
+    speedSessionPausedAccumMs = 0;
+    speedLastPauseStartedAt = 0;
+  }
+
+  // Toggle Standard vs Speed UI elements inside Runner
+  const segTrack = document.getElementById("quiz-progress-segments-track");
+  const speedWrap = document.getElementById("speed-countdown-wrapper");
+  const stdPrompt = document.getElementById("quiz-question-text");
+  const stdOptions = document.getElementById("quiz-options-container");
+  const speedStage = document.getElementById("speed-flashcard-stage");
+  const playPauseBtn = document.getElementById("btn-speed-play-pause");
+
+  if (segTrack) segTrack.style.display = isSpeed ? "none" : "flex";
+  if (speedWrap) speedWrap.style.display = isSpeed ? "block" : "none";
+  if (stdPrompt) stdPrompt.style.display = isSpeed ? "none" : "block";
+  if (stdOptions) stdOptions.style.display = isSpeed ? "none" : "flex";
+  if (speedStage) speedStage.style.display = isSpeed ? "block" : "none";
+  if (playPauseBtn) playPauseBtn.style.display = isSpeed ? "inline-flex" : "none";
+
+  // Reset Summary Card defaults
+  const sumTitle = document.getElementById("summary-heading-title");
+  const sumSub = document.getElementById("summary-heading-subtitle");
+  const speedStrip = document.getElementById("speed-summary-metrics");
+  const restartBtn = document.getElementById("btn-speed-restart");
+  const backBtn = document.getElementById("btn-summary-back");
+  if (sumTitle) sumTitle.innerText = "Quiz Completed!";
+  if (sumSub) sumSub.innerText = "Your score has been logged to your attempt records.";
+  if (speedStrip) speedStrip.style.display = "none";
+  if (restartBtn) restartBtn.style.display = "none";
+  if (backBtn) backBtn.innerText = "Back to Library";
 
   const activeColor = getSubjectColor(quiz.subject || "General", quiz.colorAccent);
   document.documentElement.style.setProperty("--subj-accent", activeColor);
@@ -1456,12 +2038,16 @@ function startQuizSession(quiz, mode = "device") {
   if (resultSummary) resultSummary.style.display = "none";
   if (runnerEl) runnerEl.style.display = "block";
 
-  const modeBadge = mode === "paper" ? " [Pen & Paper]" : "";
+  const modeBadge = mode === "paper" ? " [Pen & Paper]" : mode === "speed" ? " [⚡ Speed]" : "";
   const titleEl = document.getElementById("active-quiz-title");
   if (titleEl) titleEl.innerText = quiz.title + modeBadge;
 
   window.scrollTo({ top: 0, behavior: "smooth" });
   renderActiveQuestion();
+
+  if (isSpeed) {
+    startSpeedCardCycle(false);
+  }
 }
 
 function renderSegmentedProgressBar() {
@@ -1517,64 +2103,99 @@ function renderActiveQuestion() {
   );
 
   const counterLabel = document.getElementById("q-counter-label");
-  if (counterLabel) counterLabel.innerText = `Question ${currentQuestionIdx + 1} of ${total}`;
+  if (counterLabel) {
+    counterLabel.innerText =
+      currentQuizMode === "speed"
+        ? `Card ${currentQuestionIdx + 1} of ${total}`
+        : `Question ${currentQuestionIdx + 1} of ${total}`;
+  }
 
   const navCounter = document.getElementById("runner-matrix-counter");
   if (navCounter) navCounter.innerText = `${currentQuestionIdx + 1} / ${total}`;
 
-  const qTextEl = document.getElementById("quiz-question-text");
-  if (qTextEl) {
-    const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
-    if (activeQuizInstance.isBoardExam && q.sourceDeckTitle) {
-      const scopeTag =
-        activeQuizInstance.boardExamScope === "comprehensive" && q.sourceSubject
-          ? `${escapeHtml(q.sourceSubject)} • ${escapeHtml(q.sourceDeckTitle)}`
-          : escapeHtml(q.sourceDeckTitle);
-      qTextEl.innerHTML = `<div class="quiz-source-deck-chip">📚 ${scopeTag}</div><div>${currentQuestionIdx + 1}. ${escapeHtml(rawPrompt)}</div>`;
-    } else {
-      qTextEl.innerText = `${currentQuestionIdx + 1}. ${rawPrompt}`;
+  const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
+
+  if (currentQuizMode === "speed") {
+    const frontEl = document.getElementById("speed-card-front-text");
+    const backAnsEl = document.getElementById("speed-card-back-answer");
+    const backRatEl = document.getElementById("speed-card-back-rationale");
+
+    if (frontEl) {
+      frontEl.innerText = `${currentQuestionIdx + 1}. ${rawPrompt}`;
     }
-  }
 
-  const expBox = document.getElementById("active-explanation");
-  if (expBox) expBox.style.display = "none";
+    const ansLetter = (q.answer || "a").toLowerCase();
+    const matchedOpt = (q.options || []).find(
+      (o) => (o.letter || "").toLowerCase() === ansLetter
+    ) || (q.options && q.options[0]);
+    const ansText = matchedOpt ? matchedOpt.text : "(No answer text provided)";
 
-  const container = document.getElementById("quiz-options-container");
-  if (container) {
-    container.innerHTML = "";
-
-    (q.options || []).forEach((opt, optIdx) => {
-      const optLetter = (opt.letter || String.fromCharCode(97 + optIdx)).toLowerCase();
-      const optText = typeof opt === "string" ? opt : (opt.text || "");
-      const isSelected = userAnswers[currentQuestionIdx] === optLetter;
-
-      const optionRow = document.createElement("div");
-      optionRow.className = "quiz-option-pill" + (isSelected ? " selected" : "");
-
-      if (isSelected) {
-        optionRow.style.setProperty("border-color", activeColor, "important");
-        optionRow.style.setProperty(
-          "background-color",
-          `color-mix(in srgb, ${activeColor} 8%, #ffffff)`,
-          "important"
-        );
+    if (backAnsEl) {
+      backAnsEl.innerText = ansText;
+    }
+    if (backRatEl) {
+      if (q.explanation) {
+        backRatEl.innerText = q.explanation;
+        backRatEl.style.display = "block";
+      } else {
+        backRatEl.innerText = "";
+        backRatEl.style.display = "none";
       }
+    }
+  } else {
+    const qTextEl = document.getElementById("quiz-question-text");
+    if (qTextEl) {
+      if (activeQuizInstance.isBoardExam && q.sourceDeckTitle) {
+        const scopeTag =
+          activeQuizInstance.boardExamScope === "comprehensive" && q.sourceSubject
+            ? `${escapeHtml(q.sourceSubject)} • ${escapeHtml(q.sourceDeckTitle)}`
+            : escapeHtml(q.sourceDeckTitle);
+        qTextEl.innerHTML = `<div class="quiz-source-deck-chip">📚 ${scopeTag}</div><div>${currentQuestionIdx + 1}. ${escapeHtml(rawPrompt)}</div>`;
+      } else {
+        qTextEl.innerText = `${currentQuestionIdx + 1}. ${rawPrompt}`;
+      }
+    }
 
-      optionRow.innerHTML = `
-        <span class="option-letter-circle" style="color: ${activeColor} !important;">${optLetter.toUpperCase()}.</span>
-        <span class="option-text-body">${escapeHtml(optText)}</span>
-      `;
+    const expBox = document.getElementById("active-explanation");
+    if (expBox) expBox.style.display = "none";
 
-      optionRow.onclick = () => {
-        userAnswers[currentQuestionIdx] = optLetter;
-        renderActiveQuestion();
-      };
+    const container = document.getElementById("quiz-options-container");
+    if (container) {
+      container.innerHTML = "";
 
-      container.appendChild(optionRow);
-    });
+      (q.options || []).forEach((opt, optIdx) => {
+        const optLetter = (opt.letter || String.fromCharCode(97 + optIdx)).toLowerCase();
+        const optText = typeof opt === "string" ? opt : (opt.text || "");
+        const isSelected = userAnswers[currentQuestionIdx] === optLetter;
+
+        const optionRow = document.createElement("div");
+        optionRow.className = "quiz-option-pill" + (isSelected ? " selected" : "");
+
+        if (isSelected) {
+          optionRow.style.setProperty("border-color", activeColor, "important");
+          optionRow.style.setProperty(
+            "background-color",
+            `color-mix(in srgb, ${activeColor} 8%, #ffffff)`,
+            "important"
+          );
+        }
+
+        optionRow.innerHTML = `
+          <span class="option-letter-circle" style="color: ${activeColor} !important;">${optLetter.toUpperCase()}.</span>
+          <span class="option-text-body">${escapeHtml(optText)}</span>
+        `;
+
+        optionRow.onclick = () => {
+          userAnswers[currentQuestionIdx] = optLetter;
+          renderActiveQuestion();
+        };
+
+        container.appendChild(optionRow);
+      });
+    }
+
+    renderSegmentedProgressBar();
   }
-
-  renderSegmentedProgressBar();
 
   const prevBtn = document.getElementById("btn-runner-prev");
   if (prevBtn) prevBtn.disabled = currentQuestionIdx === 0;
@@ -1589,7 +2210,15 @@ function renderActiveQuestion() {
       "important"
     );
 
-    if (currentQuestionIdx === total - 1) {
+    if (currentQuizMode === "speed") {
+      if (currentQuestionIdx === total - 1) {
+        nextBtn.innerText = "Finish Drill ✓";
+        nextBtn.onclick = () => completeSpeedTestSession();
+      } else {
+        nextBtn.innerText = "Next →";
+        nextBtn.onclick = () => changeQuestion(1);
+      }
+    } else if (currentQuestionIdx === total - 1) {
       nextBtn.innerText = "Submit Quiz ✓";
       nextBtn.onclick = () => submitQuizAttempt();
     } else {
@@ -1607,6 +2236,10 @@ function changeQuestion(step) {
   if (newIdx >= 0 && newIdx < activeQuizInstance.questions.length) {
     currentQuestionIdx = newIdx;
     renderActiveQuestion();
+    if (currentQuizMode === "speed") {
+      // Pressing Next or Previous overrides pause state and restarts card timer
+      startSpeedCardCycle(true);
+    }
   }
 }
 
@@ -1674,6 +2307,10 @@ function buildMatrixGrid() {
       currentQuestionIdx = idx;
       renderActiveQuestion();
       closeQuestionMatrix();
+      if (currentQuizMode === "speed") {
+        // Matrix number jump also overrides pause state and starts fresh timer
+        startSpeedCardCycle(true);
+      }
     };
 
     grid.appendChild(node);
@@ -1681,6 +2318,7 @@ function buildMatrixGrid() {
 }
 
 function exitQuizRunner() {
+  stopSpeedTimer();
   if (currentQuizMode === "paper" && activeQuizInstance && document.getElementById("quiz-active-runner").style.display !== "none") {
     openPaperScoreModal();
   } else {
@@ -1689,7 +2327,10 @@ function exitQuizRunner() {
 }
 
 function finishAndReturnToLibrary() {
+  stopSpeedTimer();
   const wasBoardExam = !!activeQuizInstance?.isBoardExam;
+  const wasSpeedTest = currentQuizMode === "speed" || activeQuizInstance?.deckMode === "speed";
+
   document.querySelector(".app-container")?.classList.remove("quiz-focus-mode");
   document.documentElement.style.removeProperty("--subj-accent");
 
@@ -1707,11 +2348,18 @@ function finishAndReturnToLibrary() {
 
   if (wasBoardExam) {
     switchView("board-exam");
+  } else if (wasSpeedTest) {
+    switchView("speed-test");
   }
 }
 
 async function submitQuizAttempt() {
   if (!activeQuizInstance || !activeQuizInstance.questions) return;
+
+  if (currentQuizMode === "speed") {
+    completeSpeedTestSession();
+    return;
+  }
 
   if (currentQuizMode === "paper") {
     openPaperScoreModal();
@@ -1807,7 +2455,7 @@ async function submitQuizAttempt() {
 }
 
 /* --------------------------------------------------------------------------
-   10. PEN & PAPER MODE & RECHECK / RE-GRADE HANDLERS
+   11. PEN & PAPER MODE & RECHECK / RE-GRADE HANDLERS
    -------------------------------------------------------------------------- */
 function renderPaperChecklistGrid(total, preselectedSet = new Set()) {
   const container = document.getElementById("paper-items-grid");
@@ -1852,14 +2500,14 @@ function openPaperScoreModal() {
   const priBtn = document.getElementById("paper-modal-primary-btn");
 
   if (titleEl) titleEl.innerText = "Log Mistakes";
-  if (subEl) subEl.innerText = "Tap the items you got wrong (or save now and Recheck anytime in Review).";
+  if (subEl) subEl.innerText = "Tap the items you got wrong, or click 'Save & Check Later' to preserve this exact exam set and grade it in Review.";
   if (secBtn) {
-    secBtn.innerText = "Skip";
+    secBtn.innerText = "Save & Check Later";
     secBtn.onclick = () => skipPaperScoreLogging();
   }
   if (priBtn) {
-    priBtn.innerText = "Save Record";
-    priBtn.onclick = () => confirmPaperScoreLogging();
+    priBtn.innerText = "Save Graded Record";
+    priBtn.onclick = () => confirmPaperScoreLogging(false);
   }
 
   renderPaperChecklistGrid(total, selectedPaperMistakes);
@@ -1968,6 +2616,7 @@ function applyMistakesToRecordObject(record, mistakesSet) {
   record.mistakesCount = mistakesCount;
   record.mistakenIndices = sortedMistakes;
   record.userAnswers = updatedAnswers;
+  record.isPendingRecheck = false;
   return record;
 }
 
@@ -1996,7 +2645,6 @@ async function confirmRecheckRecordUpdate() {
   }
   updateDashboardMetrics();
 
-  // If currently viewing this record in deep-dive review, refresh review screen live
   if (
     document.getElementById("view-review")?.classList.contains("active") &&
     currentActiveAttemptRecord?.id === targetId
@@ -2032,14 +2680,12 @@ function toggleReviewItemGrade(questionIdx) {
     if (!wasCorrect) mistakesSet.add(idx);
   });
 
-  // Flip the clicked question's grade
   if (mistakesSet.has(questionIdx)) {
     mistakesSet.delete(questionIdx);
   } else {
     mistakesSet.add(questionIdx);
   }
 
-  // If an on-device item is manually toggled, switch to paper-style override grading so custom toggles persist cleanly
   if (!isPaperMode) {
     targetRecord.mode = "paper";
   }
@@ -2053,9 +2699,10 @@ function toggleReviewItemGrade(questionIdx) {
   }
   currentActiveAttemptRecord = targetRecord;
 
-  // Refresh review banner, pill counts, cards, and tables
-  document.getElementById("review-score-text").innerText = targetRecord.score;
-  document.getElementById("review-accuracy-text").innerText = targetRecord.percentage;
+  const bannerEl = document.getElementById("review-score-banner");
+  if (bannerEl) {
+    bannerEl.firstElementChild.innerHTML = `Score: <span id="review-score-text" style="color: var(--primary);">${escapeHtml(targetRecord.score)}</span> &bull; Accuracy: <span id="review-accuracy-text" style="color: var(--primary);">${escapeHtml(targetRecord.percentage)}</span>`;
+  }
 
   const total = targetRecord.questions.length;
   const mistakesCount = targetRecord.mistakesCount;
@@ -2107,16 +2754,35 @@ function retakeCurrentReviewRecord() {
   });
 }
 
-async function confirmPaperScoreLogging() {
-  const total = activeQuizInstance ? activeQuizInstance.questions.length : 0;
-  const mistakes = selectedPaperMistakes.size;
-  const score = total - mistakes;
-  const percentage = total > 0 ? Math.round((score / total) * 100) + "%" : "0%";
-  const isBoardExam = !!activeQuizInstance?.isBoardExam;
+async function confirmPaperScoreLogging(isPendingRecheck = false) {
+  if (!activeQuizInstance || !Array.isArray(activeQuizInstance.questions)) {
+    closePaperScoreModal();
+    finishAndReturnToLibrary();
+    return;
+  }
+
+  const total = activeQuizInstance.questions.length;
+  const mistakes = isPendingRecheck ? 0 : selectedPaperMistakes.size;
+  const score = isPendingRecheck ? 0 : total - mistakes;
+  const percentage = isPendingRecheck
+    ? "Pending"
+    : total > 0
+    ? Math.round((score / total) * 100) + "%"
+    : "0%";
+  const isBoardExam = !!activeQuizInstance.isBoardExam;
+  const flaggedArray = Array.from(flaggedQuestions).map((n) => Number(n));
 
   const syntheticAnswers = {};
   activeQuizInstance.questions.forEach((q, idx) => {
-    syntheticAnswers[idx] = selectedPaperMistakes.has(idx) ? "__WRONG__" : (q.answer ? q.answer.toLowerCase() : "correct");
+    if (isPendingRecheck) {
+      syntheticAnswers[idx] = "__UNGRADED__";
+    } else {
+      syntheticAnswers[idx] = selectedPaperMistakes.has(idx)
+        ? "__WRONG__"
+        : q.answer
+        ? q.answer.toLowerCase()
+        : "correct";
+    }
   });
 
   const record = {
@@ -2126,12 +2792,14 @@ async function confirmPaperScoreLogging() {
     subject: activeQuizInstance.subject || "General",
     isBoardExam: isBoardExam,
     boardExamScope: activeQuizInstance.boardExamScope || null,
+    isPendingRecheck: !!isPendingRecheck,
     date: new Date().toISOString().split("T")[0],
     score: `${score} / ${total}`,
     percentage: percentage,
     mode: "paper",
     mistakesCount: mistakes,
-    mistakenIndices: Array.from(selectedPaperMistakes),
+    mistakenIndices: isPendingRecheck ? [] : Array.from(selectedPaperMistakes),
+    flaggedIndices: flaggedArray,
     questions: activeQuizInstance.questions,
     userAnswers: syntheticAnswers,
   };
@@ -2139,11 +2807,29 @@ async function confirmPaperScoreLogging() {
   const records = JSON.parse(localStorage.getItem("quiz_records") || "[]");
   records.unshift(record);
   localStorage.setItem("quiz_records", JSON.stringify(records));
+  currentRecordsCache = records;
 
   await renderRecordsTable();
   updateDashboardMetrics();
   closePaperScoreModal();
-  finishAndReturnToLibrary();
+
+  if (isPendingRecheck) {
+    // Open Attempt Review immediately so the user can view answer keys and check their paper right away
+    const returnTarget = isBoardExam ? "board-exam" : "records";
+    document.querySelector(".app-container")?.classList.remove("quiz-focus-mode");
+    document.documentElement.style.removeProperty("--subj-accent");
+    const runner = document.getElementById("quiz-active-runner");
+    const summary = document.getElementById("quiz-result-summary");
+    const deckView = document.getElementById("quiz-deck-view");
+    if (runner) runner.style.display = "none";
+    if (summary) summary.style.display = "none";
+    if (deckView) deckView.style.display = "block";
+    closeQuestionMatrix();
+    activeQuizInstance = null;
+    openFullAttemptReview(record.id, returnTarget);
+  } else {
+    finishAndReturnToLibrary();
+  }
 }
 
 function closePaperScoreModal() {
@@ -2152,13 +2838,13 @@ function closePaperScoreModal() {
   if (modal) modal.style.display = "none";
 }
 
-function skipPaperScoreLogging() {
-  closePaperScoreModal();
-  finishAndReturnToLibrary();
+async function skipPaperScoreLogging() {
+  // Always save the Pen & Paper attempt as Pending Recheck so randomized Board Exam / quiz question pools are never lost
+  await confirmPaperScoreLogging(true);
 }
 
 /* --------------------------------------------------------------------------
-   11. RESULT BREAKDOWN & HISTORICAL ATTEMPT REVIEW
+   12. RESULT BREAKDOWN & HISTORICAL ATTEMPT REVIEW
    -------------------------------------------------------------------------- */
 function updateSummaryFilterPillCounts(items) {
   const setEl = (id, val) => {
@@ -2272,6 +2958,8 @@ function renderSummaryReviewItems(items) {
     return;
   }
 
+  const isSpeedSummary = currentQuizMode === "speed";
+
   items.forEach((q) => {
     const card = document.createElement("div");
     card.onclick = (e) => e.stopPropagation();
@@ -2282,23 +2970,34 @@ function renderSummaryReviewItems(items) {
     else cardClass += " is-wrong";
     card.className = cardClass;
 
-    const optionsHtml = q.options.map((opt) => {
-      let extraClass = "";
-      let labelTag = "";
-      if (q.chosenAnswer && opt.letter.toLowerCase() === String(q.chosenAnswer).toLowerCase()) {
-        extraClass = q.isCorrect ? "is-answer" : "user-wrong";
-        labelTag = q.isCorrect ? " <strong>(Your Answer - Correct)</strong>" : " <strong>(Your Answer)</strong>";
-      } else if (q.answer && opt.letter.toLowerCase() === q.answer.toLowerCase()) {
-        extraClass = "is-answer";
-        labelTag = " <strong>(Correct Answer)</strong>";
-      }
-      return `<div class="review-opt-row ${extraClass}"><span>${opt.letter.toUpperCase()}.</span><span>${opt.text}${labelTag}</span></div>`;
-    }).join("");
+    let optionsHtml = "";
+    if (isSpeedSummary) {
+      const ansLetter = (q.answer || "a").toLowerCase();
+      const matchedOpt = (q.options || []).find((o) => (o.letter || "").toLowerCase() === ansLetter) || (q.options && q.options[0]);
+      optionsHtml = `<div class="review-opt-row is-answer"><span>✓</span><span><strong>Answer:</strong> ${escapeHtml(matchedOpt ? matchedOpt.text : "")}</span></div>`;
+    } else {
+      optionsHtml = q.options.map((opt) => {
+        let extraClass = "";
+        let labelTag = "";
+        if (q.chosenAnswer && opt.letter.toLowerCase() === String(q.chosenAnswer).toLowerCase()) {
+          extraClass = q.isCorrect ? "is-answer" : "user-wrong";
+          labelTag = q.isCorrect ? " <strong>(Your Answer - Correct)</strong>" : " <strong>(Your Answer)</strong>";
+        } else if (q.answer && opt.letter.toLowerCase() === q.answer.toLowerCase()) {
+          extraClass = "is-answer";
+          labelTag = " <strong>(Correct Answer)</strong>";
+        }
+        return `<div class="review-opt-row ${extraClass}"><span>${opt.letter.toUpperCase()}.</span><span>${opt.text}${labelTag}</span></div>`;
+      }).join("");
+    }
 
     let badgesHtml = q.isFlagged ? `<span class="review-item-badge badge-flagged">🚩 Flagged</span> ` : "";
-    badgesHtml += q.isCorrect
-      ? `<span class="review-item-badge badge-correct">Question ${q.originalIndex + 1} &bull; Correct</span>`
-      : `<span class="review-item-badge badge-wrong">Question ${q.originalIndex + 1} &bull; Incorrect</span>`;
+    if (isSpeedSummary) {
+      badgesHtml += `<span class="review-item-badge badge-correct">Card ${q.originalIndex + 1}</span>`;
+    } else {
+      badgesHtml += q.isCorrect
+        ? `<span class="review-item-badge badge-correct">Question ${q.originalIndex + 1} &bull; Correct</span>`
+        : `<span class="review-item-badge badge-wrong">Question ${q.originalIndex + 1} &bull; Incorrect</span>`;
+    }
 
     if (q.sourceDeckTitle) {
       badgesHtml += ` <span class="review-item-badge" style="background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-subtle);">📚 ${escapeHtml(q.sourceDeckTitle)}</span>`;
@@ -2310,18 +3009,21 @@ function renderSummaryReviewItems(items) {
     }).join("");
 
     const rawPrompt = String(q.question || "").replace(/^\d+[\.\)]\s*/, "");
+    const keyControlHtml = isSpeedSummary
+      ? ""
+      : `<div class="review-card-key-control">
+           <span>Correct Key:</span>
+           <select class="review-key-select" onchange="updateQuestionAnswerKey(${q.originalIndex}, this.value)">
+             ${optionsDropdownHtml}
+           </select>
+         </div>`;
 
     card.innerHTML = `
       <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">${badgesHtml}</div>
       <div style="font-weight: 800; font-size: 0.98rem; margin-bottom: 8px;">${q.originalIndex + 1}. ${escapeHtml(rawPrompt)}</div>
       <div class="review-options-list">${optionsHtml}</div>
       ${q.explanation ? `<div class="explanation-callout" style="margin-top: 10px;"><strong>Rationale:</strong> ${q.explanation}</div>` : ""}
-      <div class="review-card-key-control">
-        <span>Correct Key:</span>
-        <select class="review-key-select" onchange="updateQuestionAnswerKey(${q.originalIndex}, this.value)">
-          ${optionsDropdownHtml}
-        </select>
-      </div>
+      ${keyControlHtml}
     `;
     list.appendChild(card);
   });
@@ -2335,22 +3037,43 @@ function openFullAttemptReview(recordId, returnView = "records") {
     return;
   }
 
-  previousViewBeforeReview = returnView || (record.isBoardExam ? "board-exam" : "records");
+  previousViewBeforeReview = returnView || (record.isBoardExam ? "board-exam" : record.mode === "speed" ? "speed-test" : "records");
   currentActiveAttemptRecord = record;
 
+  const isSpeedRecord = record.mode === "speed";
   document.getElementById("review-panel-title").innerText = `Review: ${record.title}`;
   document.getElementById("review-panel-subtitle").innerText = `Attempted on ${record.date}`;
-  document.getElementById("review-score-text").innerText = record.score;
-  document.getElementById("review-accuracy-text").innerText = record.percentage;
+
+  const bannerEl = document.getElementById("review-score-banner");
+  if (bannerEl) {
+    if (isSpeedRecord) {
+      const timeStr = record.durationSec !== undefined ? formatDurationSeconds(record.durationSec) : record.percentage;
+      bannerEl.firstElementChild.innerHTML = `Cards Completed: <span id="review-score-text" style="color: var(--primary);">${escapeHtml(record.score)}</span> &bull; Total Time: <span id="review-accuracy-text" style="color: var(--primary);">${escapeHtml(timeStr)}</span>`;
+    } else if (record.isPendingRecheck) {
+      bannerEl.firstElementChild.innerHTML = `Status: <span id="review-score-text" style="color: #b45309;">Pending Recheck (${record.questions.length} items)</span> &bull; <span id="review-accuracy-text" style="color: var(--text-muted);">Tap 'Mark Mistake' below or use Recheck Grid</span>`;
+    } else {
+      bannerEl.firstElementChild.innerHTML = `Score: <span id="review-score-text" style="color: var(--primary);">${escapeHtml(record.score)}</span> &bull; Accuracy: <span id="review-accuracy-text" style="color: var(--primary);">${escapeHtml(record.percentage)}</span>`;
+    }
+  }
 
   const backBtn = document.getElementById("btn-review-back");
   if (backBtn) {
-    backBtn.innerText = previousViewBeforeReview === "board-exam" ? "← Back to Board Exam" : "← Back to Records";
+    backBtn.innerText =
+      previousViewBeforeReview === "board-exam"
+        ? "← Back to Board Exam"
+        : previousViewBeforeReview === "speed-test"
+        ? "← Back to Speed Test"
+        : "← Back to Records";
   }
+
+  const recheckBtn = document.getElementById("btn-review-recheck-modal");
+  const recheckHint = document.getElementById("review-recheck-hint");
+  if (recheckBtn) recheckBtn.style.display = isSpeedRecord ? "none" : "inline-flex";
+  if (recheckHint) recheckHint.style.display = isSpeedRecord ? "none" : "inline";
 
   const retakeBtn = document.getElementById("btn-review-retake-exact");
   if (retakeBtn) {
-    retakeBtn.style.display = record.isBoardExam || /board exam/i.test(record.title || "") ? "inline-flex" : "none";
+    retakeBtn.style.display = !isSpeedRecord && (record.isBoardExam || /board exam/i.test(record.title || "")) ? "inline-flex" : "none";
   }
 
   const isPaperMode = record.mode === "paper";
@@ -2362,7 +3085,9 @@ function openFullAttemptReview(recordId, returnView = "records") {
 
   record.questions.forEach((q, idx) => {
     let isCorrect = false;
-    if (isPaperMode) {
+    if (isSpeedRecord) {
+      isCorrect = true;
+    } else if (isPaperMode) {
       const isMistake = record.mistakenIndices
         ? record.mistakenIndices.includes(idx)
         : (record.userAnswers && record.userAnswers[idx] === "__WRONG__");
@@ -2406,6 +3131,7 @@ function renderAttemptReviewCards() {
 
   container.innerHTML = "";
   const isPaperMode = record.mode === "paper";
+  const isSpeedRecord = record.mode === "speed";
   const rawFlags = record.flaggedIndices || record.flagged_indices || [];
   const flaggedSet = new Set(rawFlags.map((n) => Number(n)));
   let renderedCount = 0;
@@ -2414,7 +3140,9 @@ function renderAttemptReviewCards() {
     const isFlagged = flaggedSet.has(idx);
     let isCorrect = false;
 
-    if (isPaperMode) {
+    if (isSpeedRecord) {
+      isCorrect = true;
+    } else if (isPaperMode) {
       const isMistake = record.mistakenIndices
         ? record.mistakenIndices.includes(idx)
         : (record.userAnswers && record.userAnswers[idx] === "__WRONG__");
@@ -2437,7 +3165,11 @@ function renderAttemptReviewCards() {
     card.className = cardClass;
 
     let optionsHtml = "";
-    if (isPaperMode) {
+    if (isSpeedRecord) {
+      const ansLetter = (q.answer || "a").toLowerCase();
+      const matchedOpt = (q.options || []).find((o) => (o.letter || "").toLowerCase() === ansLetter) || (q.options && q.options[0]);
+      optionsHtml = `<div class="review-opt-row is-answer"><span>✓</span><span><strong>Card Back:</strong> ${escapeHtml(matchedOpt ? matchedOpt.text : "")}</span></div>`;
+    } else if (isPaperMode) {
       optionsHtml = q.options.map((opt) => {
         const isAnswer = q.answer && opt.letter.toLowerCase() === q.answer.toLowerCase();
         return `<div class="review-opt-row ${isAnswer ? "is-answer" : "paper-neutral"}">
@@ -2463,15 +3195,21 @@ function renderAttemptReviewCards() {
     }
 
     let badgesHtml = isFlagged ? `<span class="review-item-badge badge-flagged">🚩 Flagged</span> ` : "";
-    badgesHtml += isCorrect
-      ? `<span class="review-item-badge badge-correct">Question ${idx + 1} &bull; Correct</span>`
-      : `<span class="review-item-badge badge-wrong">Question ${idx + 1} &bull; Mistake</span>`;
+    if (isSpeedRecord) {
+      badgesHtml += `<span class="review-item-badge badge-correct">Card ${idx + 1}</span>`;
+    } else {
+      badgesHtml += isCorrect
+        ? `<span class="review-item-badge badge-correct">Question ${idx + 1} &bull; Correct</span>`
+        : `<span class="review-item-badge badge-wrong">Question ${idx + 1} &bull; Mistake</span>`;
+    }
 
     if (q.sourceDeckTitle) {
       badgesHtml += ` <span class="review-item-badge" style="background: var(--surface-alt); color: var(--text-muted); border: 1px solid var(--border-subtle);">📚 ${escapeHtml(q.sourceDeckTitle)}</span>`;
     }
 
-    const gradeToggleBtnHtml = isCorrect
+    const gradeToggleBtnHtml = isSpeedRecord
+      ? ""
+      : isCorrect
       ? `<button type="button" class="btn-recheck-grade-toggle is-marked-wrong" onclick="toggleReviewItemGrade(${idx})" title="Mark this item as a mistake">✕ Mark Mistake</button>`
       : `<button type="button" class="btn-recheck-grade-toggle is-marked-correct" onclick="toggleReviewItemGrade(${idx})" title="Mark this item as correct">✓ Mark Correct</button>`;
 
@@ -2498,10 +3236,12 @@ function renderAttemptReviewCards() {
 }
 
 /* --------------------------------------------------------------------------
-   12. RECORDS TABLE, STATISTICS, STREAKS & DELETION
+   13. RECORDS TABLE, STATISTICS, STREAKS & DELETION
    -------------------------------------------------------------------------- */
 function calculateRecordsStatistics(records) {
-  const safeRecords = Array.isArray(records) ? records : [];
+  const safeRecords = (Array.isArray(records) ? records : []).filter(
+    (r) => r.mode !== "speed" && !r.isPendingRecheck
+  );
   const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]");
 
   const subjectMap = {};
@@ -2571,7 +3311,8 @@ function calculateRecordsStatistics(records) {
     flagRateEl.innerText = `${flagPct}%`;
   }
 
-  const rawDateStrings = safeRecords
+  const allLocalRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+  const rawDateStrings = allLocalRecords
     .map((r) => {
       if (!r.date) return null;
       const match = String(r.date).match(/^\d{4}-\d{2}-\d{2}/);
@@ -2636,6 +3377,9 @@ async function renderRecordsTable() {
   if (document.getElementById("view-board-exam")?.classList.contains("active")) {
     renderBoardExamView();
   }
+  if (document.getElementById("view-speed-test")?.classList.contains("active")) {
+    renderSpeedTestView();
+  }
   updateDashboardMetrics();
 }
 
@@ -2648,6 +3392,7 @@ function updateRecordFilterCounts(records) {
   setEl("record-count-all", safeRecords.length);
   setEl("record-count-device", safeRecords.filter((r) => (r.mode || "device") === "device").length);
   setEl("record-count-paper", safeRecords.filter((r) => r.mode === "paper").length);
+  setEl("record-count-speed", safeRecords.filter((r) => r.mode === "speed").length);
 }
 
 function filterRecordsTable(filterMode) {
@@ -2722,8 +3467,8 @@ function renderFilteredRecordsRows() {
         return currentSortOrder === "asc" ? valA - valB : valB - valA;
       }
       case "accuracy": {
-        const valA = parseFloat(String(a.percentage || "0").replace("%", "")) || 0;
-        const valB = parseFloat(String(b.percentage || "0").replace("%", "")) || 0;
+        const valA = a.mode === "speed" ? (Number(a.durationSec) || 0) : a.isPendingRecheck ? -1 : (parseFloat(String(a.percentage || "0").replace("%", "")) || 0);
+        const valB = b.mode === "speed" ? (Number(b.durationSec) || 0) : b.isPendingRecheck ? -1 : (parseFloat(String(b.percentage || "0").replace("%", "")) || 0);
         return currentSortOrder === "asc" ? valA - valB : valB - valA;
       }
       default:
@@ -2733,26 +3478,49 @@ function renderFilteredRecordsRows() {
 
   items.forEach((r, idx) => {
     const recordId = r.id || `rec_${idx}`;
+    const isSpeed = r.mode === "speed";
+    const isPending = !!r.isPendingRecheck;
     const row = document.createElement("tr");
     row.onclick = (e) => {
       if (e.target.closest("button")) return;
       openFullAttemptReview(recordId, "records");
     };
 
-    const modeBadge = r.mode === "paper"
-      ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--surface-alt); border: 1px solid var(--border-subtle); color: var(--text-muted); margin-left: 6px;">Paper</span>`
-      : "";
+    const modeBadge =
+      r.mode === "paper"
+        ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--surface-alt); border: 1px solid var(--border-subtle); color: var(--text-muted); margin-left: 6px;">Paper</span>`
+        : isSpeed
+        ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--amber-bg); border: 1px solid #fde68a; color: #b45309; font-weight: 800; margin-left: 6px;">⚡ Speed</span>`
+        : "";
     const boardBadge = r.isBoardExam
       ? `<span style="font-size: 0.72rem; padding: 2px 8px; border-radius: 9999px; background: var(--accent-mint); border: 1px solid #bfdbfe; color: var(--primary); font-weight: 800; margin-left: 6px;">Board Exam</span>`
       : "";
+    const pendingBadge = isPending
+      ? `<span class="review-item-badge badge-pending" style="margin-left: 6px;">Pending Recheck</span>`
+      : "";
+
+    const recheckBtnHtml = isSpeed
+      ? ""
+      : `<button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" type="button" onclick="openRecheckRecordModal('${recordId}')" title="Recheck / Grade Score">Recheck</button>`;
+
+    const scoreDisplay = isSpeed
+      ? `${escapeHtml(r.score)} Cards`
+      : isPending
+      ? `-- / ${r.questions ? r.questions.length : 0}`
+      : escapeHtml(r.score);
+    const metricDisplay = isSpeed
+      ? (r.durationSec !== undefined ? formatDurationSeconds(r.durationSec) : escapeHtml(r.percentage))
+      : isPending
+      ? `<span style="color: #b45309; font-weight: 800;">Ungraded</span>`
+      : `<span style="color: var(--primary); font-weight: 800;">${escapeHtml(r.percentage)}</span>`;
 
     row.innerHTML = `
-      <td><strong>${escapeHtml(r.title)}</strong> ${boardBadge}${modeBadge}</td>
+      <td><strong>${escapeHtml(r.title)}</strong> ${boardBadge}${modeBadge}${pendingBadge}</td>
       <td>${escapeHtml(r.date)}</td>
-      <td>${escapeHtml(r.score)}</td>
-      <td><span style="color: var(--primary); font-weight: 800;">${escapeHtml(r.percentage)}</span></td>
+      <td>${scoreDisplay}</td>
+      <td>${metricDisplay}</td>
       <td style="text-align: center; white-space: nowrap;">
-        <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" type="button" onclick="openRecheckRecordModal('${recordId}')" title="Recheck / Grade Score">Recheck</button>
+        ${recheckBtnHtml}
         <button class="btn btn-danger" style="padding: 5px 10px; font-size: 0.78rem;" type="button" onclick="handleDeleteRecordClick('${recordId}', ${idx})">Delete</button>
       </td>
     `;
@@ -2822,8 +3590,23 @@ async function clearAllRecords() {
 }
 
 /* --------------------------------------------------------------------------
-   13. MANUAL QUIZ CREATOR & DECK EDITOR
+   14. MANUAL QUIZ CREATOR & DECK EDITOR (SUPPORTS SLOW & SPEED MODES)
    -------------------------------------------------------------------------- */
+function openUploadWithMode(defaultMode = "slow") {
+  switchView("upload");
+  const modeSel = document.getElementById("quiz-deck-mode-select");
+  if (modeSel) modeSel.value = defaultMode === "speed" ? "speed" : "slow";
+}
+
+function openBuilderWithMode(defaultMode = "slow") {
+  switchView("create");
+  const modeSel = document.getElementById("create-quiz-deck-mode");
+  if (modeSel) {
+    modeSel.value = defaultMode === "speed" ? "speed" : "slow";
+    onBuilderDeckModeChange("create", modeSel.value);
+  }
+}
+
 function initManualCreator() {
   populateEditQuizDropdown();
   startFreshQuizCreation();
@@ -2841,9 +3624,33 @@ function populateEditQuizDropdown() {
     .forEach((quiz) => {
       const opt = document.createElement("option");
       opt.value = quiz.id;
-      opt.innerText = `${quiz.title} (${quiz.totalQuestions} items)`;
+      const prefix = quiz.deckMode === "speed" ? "⚡ " : "";
+      opt.innerText = `${prefix}${quiz.title} (${quiz.totalQuestions} items)`;
       dropdown.appendChild(opt);
     });
+}
+
+function onBuilderDeckModeChange(prefix, modeValue) {
+  const containerId = prefix === "create" ? "creator-questions-container" : "editor-questions-container";
+  const container = document.getElementById(containerId);
+  if (!container) return;
+
+  const isSpeed = modeValue === "speed";
+  container.querySelectorAll(".create-question-card").forEach((card, idx) => {
+    card.classList.toggle("is-speed-card", isSpeed);
+    const headerStrong = card.querySelector(".create-card-header strong");
+    if (headerStrong) {
+      headerStrong.innerText = isSpeed ? `Card ${idx + 1}` : `Question ${idx + 1}`;
+    }
+    const promptInput = card.querySelector(".q-input-prompt");
+    if (promptInput) {
+      promptInput.placeholder = isSpeed ? "Front of card (Recall prompt)..." : "Enter question prompt...";
+    }
+    const optASpan = card.querySelector('.input-with-label span[data-opt-label="a"]');
+    const optAInput = card.querySelector('.opt-val[data-opt="a"]');
+    if (optASpan) optASpan.innerText = isSpeed ? "Back" : "A";
+    if (optAInput) optAInput.placeholder = isSpeed ? "Back of card (Correct Answer)..." : "Option A";
+  });
 }
 
 function startFreshQuizCreation() {
@@ -2852,6 +3659,9 @@ function startFreshQuizCreation() {
 
   const subjectInput = document.getElementById("create-quiz-subject");
   if (subjectInput) subjectInput.value = "General";
+
+  const modeSelect = document.getElementById("create-quiz-deck-mode");
+  if (modeSelect) modeSelect.value = "slow";
 
   const container = document.getElementById("creator-questions-container");
   if (container) {
@@ -2871,9 +3681,13 @@ function loadQuizForEditing(quizId) {
   const quiz = stored.find((q) => q.id === quizId);
   if (!quiz) return;
 
+  const deckMode = quiz.deckMode === "speed" ? "speed" : "slow";
   document.getElementById("editing-quiz-id").value = quiz.id;
   document.getElementById("edit-quiz-title").value = quiz.title;
   document.getElementById("edit-quiz-subject").value = quiz.subject || "General";
+
+  const modeSelect = document.getElementById("edit-quiz-deck-mode");
+  if (modeSelect) modeSelect.value = deckMode;
 
   const container = document.getElementById("editor-questions-container");
   container.innerHTML = "";
@@ -2886,6 +3700,7 @@ function loadQuizForEditing(quizId) {
     });
   });
 
+  onBuilderDeckModeChange("edit", deckMode);
   if (editArea) editArea.style.display = "block";
 }
 
@@ -2893,8 +3708,12 @@ function addQuestionBlock(targetContainerId, data = null) {
   const container = document.getElementById(targetContainerId);
   if (!container) return;
 
+  const isCreate = targetContainerId === "creator-questions-container";
+  const currentMode = document.getElementById(isCreate ? "create-quiz-deck-mode" : "edit-quiz-deck-mode")?.value || "slow";
+  const isSpeed = currentMode === "speed";
+
   const block = document.createElement("div");
-  block.className = "create-question-card";
+  block.className = "create-question-card" + (isSpeed ? " is-speed-card" : "");
 
   const promptVal = data ? data.question : "";
   const expVal = data ? (data.explanation || "") : "";
@@ -2906,20 +3725,20 @@ function addQuestionBlock(targetContainerId, data = null) {
 
   block.innerHTML = `
     <div class="create-card-header">
-      <strong>Question</strong>
+      <strong>${isSpeed ? "Card" : "Question"}</strong>
       <button type="button" class="btn btn-danger" style="padding: 4px 12px; font-size: 0.78rem;" onclick="this.closest('.create-question-card').remove(); renumberQuestionBlocks('${targetContainerId}')">Remove</button>
     </div>
     <div class="form-group" style="margin-bottom: 14px;">
-      <input type="text" class="q-input-prompt" placeholder="Enter question prompt..." value="${promptVal.replace(/"/g, "&quot;")}" />
+      <input type="text" class="q-input-prompt" placeholder="${isSpeed ? "Front of card (Recall prompt)..." : "Enter question prompt..."}" value="${promptVal.replace(/"/g, "&quot;")}" />
     </div>
     <div class="options-input-grid">
-      <div class="input-with-label"><span>A</span><input type="text" class="opt-val" data-opt="a" placeholder="Option A" value="${optA.replace(/"/g, "&quot;")}" /></div>
-      <div class="input-with-label"><span>B</span><input type="text" class="opt-val" data-opt="b" placeholder="Option B" value="${optB.replace(/"/g, "&quot;")}" /></div>
-      <div class="input-with-label"><span>C</span><input type="text" class="opt-val" data-opt="c" placeholder="Option C" value="${optC.replace(/"/g, "&quot;")}" /></div>
-      <div class="input-with-label"><span>D</span><input type="text" class="opt-val" data-opt="d" placeholder="Option D" value="${optD.replace(/"/g, "&quot;")}" /></div>
+      <div class="input-with-label"><span data-opt-label="a">${isSpeed ? "Back" : "A"}</span><input type="text" class="opt-val" data-opt="a" placeholder="${isSpeed ? "Back of card (Correct Answer)..." : "Option A"}" value="${optA.replace(/"/g, "&quot;")}" /></div>
+      <div class="input-with-label speed-hide-opt"><span data-opt-label="b">B</span><input type="text" class="opt-val" data-opt="b" placeholder="Option B" value="${optB.replace(/"/g, "&quot;")}" /></div>
+      <div class="input-with-label speed-hide-opt"><span data-opt-label="c">C</span><input type="text" class="opt-val" data-opt="c" placeholder="Option C" value="${optC.replace(/"/g, "&quot;")}" /></div>
+      <div class="input-with-label speed-hide-opt"><span data-opt-label="d">D</span><input type="text" class="opt-val" data-opt="d" placeholder="Option D" value="${optD.replace(/"/g, "&quot;")}" /></div>
     </div>
-    <div style="display: grid; grid-template-columns: 160px 1fr; gap: 14px; align-items: start; margin-top: 14px;">
-      <div class="form-group" style="margin-bottom: 0;">
+    <div class="builder-bottom-meta-grid" style="display: grid; grid-template-columns: 160px 1fr; gap: 14px; align-items: start; margin-top: 14px;">
+      <div class="form-group speed-hide-correct-wrap" style="margin-bottom: 0;">
         <label>Correct Answer</label>
         <select class="correct-opt-select" style="padding: 10px 14px; border-radius: var(--radius-input);">
           <option value="a" ${correctOpt === "a" ? "selected" : ""}>Option A</option>
@@ -2942,9 +3761,13 @@ function addQuestionBlock(targetContainerId, data = null) {
 function renumberQuestionBlocks(targetContainerId) {
   const container = document.getElementById(targetContainerId);
   if (!container) return;
+  const isCreate = targetContainerId === "creator-questions-container";
+  const currentMode = document.getElementById(isCreate ? "create-quiz-deck-mode" : "edit-quiz-deck-mode")?.value || "slow";
+  const labelPrefix = currentMode === "speed" ? "Card" : "Question";
+
   container.querySelectorAll(".create-question-card").forEach((card, index) => {
     const headerTitle = card.querySelector(".create-card-header strong");
-    if (headerTitle) headerTitle.innerText = `Question ${index + 1}`;
+    if (headerTitle) headerTitle.innerText = `${labelPrefix} ${index + 1}`;
   });
 }
 
@@ -2956,13 +3779,15 @@ async function saveManualQuiz(mode = "create") {
 
   const title = (document.getElementById(`${prefix}-quiz-title`)?.value || "").trim() || "Untitled Quiz";
   const subject = (document.getElementById(`${prefix}-quiz-subject`)?.value || "").trim() || "General";
+  const deckMode = document.getElementById(`${prefix}-quiz-deck-mode`)?.value === "speed" ? "speed" : "slow";
+  const isSpeed = deckMode === "speed";
   const editingId = isCreate ? null : document.getElementById("editing-quiz-id").value;
 
   const container = document.getElementById(containerId);
   const cards = container ? container.querySelectorAll(".create-question-card") : [];
 
   if (cards.length === 0) {
-    showStatus(statusBoxId, "Please add at least one question before saving.", "error");
+    showStatus(statusBoxId, "Please add at least one item before saving.", "error");
     return;
   }
 
@@ -2972,16 +3797,24 @@ async function saveManualQuiz(mode = "create") {
   cards.forEach((card, index) => {
     const prompt = card.querySelector(".q-input-prompt").value.trim();
     const optInputs = card.querySelectorAll(".opt-val");
-    const correctOpt = card.querySelector(".correct-opt-select").value;
+    const correctOpt = isSpeed ? "a" : card.querySelector(".correct-opt-select").value;
     const explanation = card.querySelector(".q-input-explanation").value.trim();
 
     if (!prompt) hasIncomplete = true;
     const options = [];
-    optInputs.forEach((input) => {
-      const val = input.value.trim();
-      if (!val) hasIncomplete = true;
-      options.push({ letter: input.getAttribute("data-opt"), text: val });
-    });
+
+    if (isSpeed) {
+      const backInput = card.querySelector('.opt-val[data-opt="a"]');
+      const backVal = backInput ? backInput.value.trim() : "";
+      if (!backVal) hasIncomplete = true;
+      options.push({ letter: "a", text: backVal });
+    } else {
+      optInputs.forEach((input) => {
+        const val = input.value.trim();
+        if (!val) hasIncomplete = true;
+        options.push({ letter: input.getAttribute("data-opt"), text: val });
+      });
+    }
 
     parsedQuestions.push({
       id: index + 1,
@@ -2993,7 +3826,13 @@ async function saveManualQuiz(mode = "create") {
   });
 
   if (hasIncomplete) {
-    showStatus(statusBoxId, "Please fill in all question prompts and all 4 choices.", "error");
+    showStatus(
+      statusBoxId,
+      isSpeed
+        ? "Please fill in both the Front prompt and Back answer for every card."
+        : "Please fill in all question prompts and all 4 choices.",
+      "error"
+    );
     return;
   }
 
@@ -3001,6 +3840,7 @@ async function saveManualQuiz(mode = "create") {
     id: editingId || ("quiz_" + Date.now()),
     title: title,
     subject: subject,
+    deckMode: deckMode,
     sortOrder: (cachedDecks || []).length,
     uploadedAt: new Date().toISOString().split("T")[0],
     totalQuestions: parsedQuestions.length,
@@ -3022,7 +3862,7 @@ async function saveManualQuiz(mode = "create") {
 
   if (isCreate) {
     startFreshQuizCreation();
-    switchView("take");
+    switchView(isSpeed ? "speed-test" : "take");
   } else {
     showStatus(statusBoxId, "Changes saved successfully!", "success");
     setTimeout(() => {
@@ -3033,7 +3873,7 @@ async function saveManualQuiz(mode = "create") {
 }
 
 /* --------------------------------------------------------------------------
-   14. FILE UPLOAD & AI TEXT PARSING ENGINE
+   15. FILE UPLOAD & AI TEXT PARSING ENGINE
    -------------------------------------------------------------------------- */
 async function handleFileUpload(e) {
   const file = e.target.files[0];
@@ -3174,6 +4014,7 @@ async function processAndLoadQuiz() {
   const text = document.getElementById("raw-paste").value.trim();
   const title = document.getElementById("quiz-title-input").value.trim();
   const subject = (document.getElementById("quiz-subject-input")?.value || "").trim();
+  const deckMode = document.getElementById("quiz-deck-mode-select")?.value === "speed" ? "speed" : "slow";
 
   if (!title) {
     showStatus("upload-status", "Please enter a Quiz Title before adding.", "error");
@@ -3205,6 +4046,7 @@ async function processAndLoadQuiz() {
       id: "quiz_" + Date.now(),
       title: title,
       subject: subject,
+      deckMode: deckMode,
       sortOrder: (cachedDecks || []).length,
       uploadedAt: new Date().toISOString().split("T")[0],
       totalQuestions: parsedQuestions.length,
@@ -3218,8 +4060,14 @@ async function processAndLoadQuiz() {
     clearUploadForm();
     await renderQuizList();
     updateDashboardMetrics();
-    switchView("take");
-    startQuizSession(quizRecord, "device");
+
+    if (deckMode === "speed") {
+      switchView("speed-test");
+      openSpeedLaunchModal(quizRecord.id);
+    } else {
+      switchView("take");
+      startQuizSession(quizRecord, "device");
+    }
   } catch (err) {
     showStatus("upload-status", "Parsing failed: " + err.message, "error");
   }
@@ -3254,7 +4102,7 @@ function clearUploadForm() {
 }
 
 /* --------------------------------------------------------------------------
-   15. OFFLINE BACKUP (JSON IMPORT/EXPORT) & PDF PRINT EXPORT
+   16. OFFLINE BACKUP (JSON IMPORT/EXPORT) & PDF PRINT EXPORT
    -------------------------------------------------------------------------- */
 function exportDataBackup() {
   try {
@@ -3269,7 +4117,7 @@ function exportDataBackup() {
     const backupMetadata = {
       backup_summary: {
         app_name: "QuizHub",
-        version: "2.4",
+        version: "2.5",
         created_date: formattedDate,
         created_time: formattedTime,
         created_timestamp_iso: now.toISOString(),
@@ -3284,6 +4132,7 @@ function exportDataBackup() {
       id: String(deck.id || `quiz_${Date.now()}_${idx}`),
       title: String(deck.title || "Untitled Assessment").trim(),
       subject: String(deck.subject || "General").trim(),
+      deckMode: deck.deckMode === "speed" ? "speed" : "slow",
       colorAccent: deck.colorAccent || "#2563eb",
       sortOrder: Number.isInteger(deck.sortOrder) ? deck.sortOrder : idx,
       uploadedAt: deck.uploadedAt || formattedDate,
@@ -3315,10 +4164,12 @@ function exportDataBackup() {
         subject: rec.subject || "General",
         isBoardExam: !!rec.isBoardExam,
         boardExamScope: rec.boardExamScope || null,
+        isPendingRecheck: !!rec.isPendingRecheck,
         date: rec.date || formattedDate,
         score: String(rec.score || "0 / 0"),
         percentage: String(rec.percentage || "0%"),
-        mode: rec.mode === "paper" ? "paper" : "device",
+        ...(rec.durationSec !== undefined ? { durationSec: Number(rec.durationSec) } : {}),
+        mode: rec.mode === "paper" ? "paper" : rec.mode === "speed" ? "speed" : "device",
         mistakesCount: Number.isInteger(rec.mistakesCount) ? rec.mistakesCount : Number(rec.mistakes_count) || rawMistakes.length,
         mistakenIndices: Array.from(new Set(rawMistakes.map((n) => Number(n)))),
         flaggedIndices: Array.from(new Set(rawFlags.map((n) => Number(n)))),
@@ -3414,6 +4265,7 @@ function handleBackupFileSelect(event) {
           id: String(d.id || `quiz_${Date.now()}_${i}`),
           title: String(d.title || "Untitled Assessment").trim(),
           subject: String(d.subject || "General").trim(),
+          deckMode: d.deckMode === "speed" ? "speed" : "slow",
           sortOrder: d.sortOrder ?? i,
           uploadedAt: d.uploadedAt || new Date().toISOString().split("T")[0],
           totalQuestions: d.totalQuestions || (d.questions ? d.questions.length : 0),
@@ -3431,10 +4283,12 @@ function handleBackupFileSelect(event) {
           subject: r.subject || "General",
           isBoardExam: !!r.isBoardExam,
           boardExamScope: r.boardExamScope || null,
+          isPendingRecheck: !!r.isPendingRecheck || r.percentage === "Pending",
           date: r.date || new Date().toISOString().split("T")[0],
           score: String(r.score || "0 / 0"),
           percentage: String(r.percentage || "0%"),
-          mode: r.mode === "paper" ? "paper" : "device",
+          ...(r.durationSec !== undefined ? { durationSec: Number(r.durationSec) } : {}),
+          mode: r.mode === "paper" ? "paper" : r.mode === "speed" ? "speed" : "device",
           mistakesCount: r.mistakesCount ?? r.mistakes_count ?? rawItemMistakes.length,
           mistakenIndices: Array.from(new Set(rawItemMistakes.map((n) => Number(n)))),
           flaggedIndices: Array.from(new Set(rawFlags.map((n) => Number(n)))),
@@ -3572,7 +4426,7 @@ function exportQuizDeckToPDF(quizId) {
 }
 
 /* --------------------------------------------------------------------------
-   16. CLOUD SYNCHRONIZATION (SUPABASE PUSH & PULL)
+   17. CLOUD SYNCHRONIZATION (SUPABASE PUSH & PULL)
    -------------------------------------------------------------------------- */
 async function pushLocalDataToSupabase() {
   if (!currentUser) {
@@ -3602,6 +4456,7 @@ async function pushLocalDataToSupabase() {
       user_id: currentUser.id,
       title: d.title || "Untitled Assessment",
       subject: d.subject || "General",
+      deck_mode: d.deckMode === "speed" ? "speed" : "slow",
       sort_order: Number.isInteger(d.sortOrder) ? d.sortOrder : idx,
       total_questions: Number(d.totalQuestions) || (d.questions ? d.questions.length : 0),
       questions: d.questions || [],
@@ -3616,7 +4471,7 @@ async function pushLocalDataToSupabase() {
       date: r.date || new Date().toISOString().split("T")[0],
       score: String(r.score || "0 / 0"),
       percentage: String(r.percentage || "0%"),
-      mode: r.mode === "paper" ? "paper" : "device",
+      mode: r.mode === "paper" ? "paper" : r.mode === "speed" ? "speed" : "device",
       mistakes_count: Number(r.mistakesCount) || 0,
       mistaken_indices: r.mistakenIndices || [],
       flagged_indices: r.flaggedIndices || [],
@@ -3690,6 +4545,7 @@ async function pullCloudDataToLocalStorage() {
       id: d.id,
       title: d.title,
       subject: d.subject,
+      deckMode: d.deck_mode === "speed" ? "speed" : "slow",
       sortOrder: d.sort_order ?? 0,
       totalQuestions: d.total_questions || (d.questions ? d.questions.length : 0),
       questions: d.questions || [],
@@ -3720,6 +4576,7 @@ async function pullCloudDataToLocalStorage() {
         questions: r.questions || [],
         userAnswers: r.user_answers || {},
         isBoardExam,
+        isPendingRecheck: r.percentage === "Pending",
         boardExamScope: isBoardExam ? (isComp ? "comprehensive" : "subject") : null,
         ...(inferredSubject ? { subject: inferredSubject } : {}),
       };
@@ -3763,12 +4620,13 @@ async function pullCloudDataToLocalStorage() {
 }
 
 /* --------------------------------------------------------------------------
-   17. DECK REPORT, COMPREHENSIVE ANALYTICS & BOARD EXAM VIEW
+   18. DECK REPORT, COMPREHENSIVE ANALYTICS & BOARD EXAM VIEW
    -------------------------------------------------------------------------- */
 function computeDeckAnalytics(deck, allRecords) {
   const cleanDeckTitle = (deck.title || "").trim().toLowerCase();
 
   const matchedRecords = allRecords.filter((rec) => {
+    if (rec.isPendingRecheck) return false;
     if (rec.deckId && rec.deckId === deck.id) return true;
     const recCleanTitle = (rec.title || "")
       .replace(/\s*\(pen & paper\)/i, "")
@@ -3829,7 +4687,7 @@ function computeDeckAnalytics(deck, allRecords) {
       date: rec.date || "Unknown",
       score: rec.score || "0 / 0",
       percentage: safePct,
-      mode: rec.mode === "paper" ? "Pen & Paper" : "On Device",
+      mode: rec.mode === "paper" ? "Pen & Paper" : rec.mode === "speed" ? "Speed Test" : "On Device",
       mistakesCount: rec.mistakesCount ?? (Array.isArray(rec.mistakenIndices) ? rec.mistakenIndices.length : 0),
     };
 
@@ -3936,7 +4794,7 @@ function buildReportCardHTML(stats, includeHeader = false) {
       <div class="${includeHeader ? "segregated-deck-card" : ""}" style="${includeHeader ? `border-left: 4px solid ${accentColor};` : ""}">
         ${headerHTML}
         <div style="text-align: center; padding: 24px 16px; background: var(--surface-alt); border-radius: 14px; border: 1px dashed var(--border-subtle);">
-          <p style="font-weight: 700; color: var(--text-muted); font-size: 0.9rem;">No test attempts recorded for this deck yet.</p>
+          <p style="font-weight: 700; color: var(--text-muted); font-size: 0.9rem;">No graded test attempts recorded for this deck yet.</p>
           <button type="button" class="btn" style="margin-top: 12px; background: ${accentColor}; border-color: ${accentColor};" onclick="closeDeckReportModal(); closeAllTestsAnalyticsModal(); launchQuizById('${stats.deck.id}')">
             Take First Attempt
           </button>
@@ -4098,7 +4956,7 @@ function openAllTestsAnalyticsModal() {
   closeSidebar();
 
   const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
-    (d) => d.isActive !== false
+    (d) => d.isActive !== false && d.deckMode !== "speed"
   );
   const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
 
@@ -4179,6 +5037,7 @@ function getBoardExamRecords(allRecords) {
 }
 
 function parseRecordPct(rec) {
+  if (rec.isPendingRecheck || rec.percentage === "Pending") return 0;
   let pct = NaN;
   if (rec.percentage !== undefined && rec.percentage !== null) {
     pct = parseFloat(String(rec.percentage).replace("%", ""));
@@ -4257,12 +5116,16 @@ function recalculateBoardExamStats(btnEl = null) {
 
 function renderBoardExamView() {
   const storedDecks = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
-    (d) => d.isActive !== false && Array.isArray(d.questions) && d.questions.length > 0
+    (d) =>
+      d.isActive !== false &&
+      d.deckMode !== "speed" &&
+      Array.isArray(d.questions) &&
+      d.questions.length > 0
   );
   const allRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
   const boardRecords = getBoardExamRecords(allRecords);
+  const gradedBoardRecords = boardRecords.filter((r) => !r.isPendingRecheck && r.percentage !== "Pending");
 
-  // Group active decks by subject
   const subjectsMap = {};
   storedDecks.forEach((d) => {
     const subj = d.subject || "General";
@@ -4277,30 +5140,31 @@ function renderBoardExamView() {
   const globalKpisEl = document.getElementById("board-exam-global-kpis");
   if (globalKpisEl) {
     const totalTaken = boardRecords.length;
+    const totalGraded = gradedBoardRecords.length;
     const avgAll =
-      totalTaken > 0
-        ? Math.round(boardRecords.reduce((acc, r) => acc + parseRecordPct(r), 0) / totalTaken)
+      totalGraded > 0
+        ? Math.round(gradedBoardRecords.reduce((acc, r) => acc + parseRecordPct(r), 0) / totalGraded)
         : 0;
     const bestRun =
-      totalTaken > 0
-        ? boardRecords.reduce((best, r) => (parseRecordPct(r) > parseRecordPct(best) ? r : best), boardRecords[0])
+      totalGraded > 0
+        ? gradedBoardRecords.reduce((best, r) => (parseRecordPct(r) > parseRecordPct(best) ? r : best), gradedBoardRecords[0])
         : null;
 
     globalKpisEl.innerHTML = `
       <div class="report-kpi-box">
         <span class="report-kpi-label">Board Exams Taken</span>
         <span class="report-kpi-val">${totalTaken}</span>
-        <span class="report-kpi-sub">Isolated from Mistake Bank</span>
+        <span class="report-kpi-sub">${totalGraded} graded &bull; ${totalTaken - totalGraded} pending</span>
       </div>
       <div class="report-kpi-box">
         <span class="report-kpi-label">Board Exam Mean</span>
         <span class="report-kpi-val" style="color: var(--primary);">${avgAll}%</span>
-        <span class="report-kpi-sub">Across ${totalTaken} simulation${totalTaken === 1 ? "" : "s"}</span>
+        <span class="report-kpi-sub">Across ${totalGraded} graded run${totalGraded === 1 ? "" : "s"}</span>
       </div>
       <div class="report-kpi-box">
         <span class="report-kpi-label">Highest Board Score</span>
         <span class="report-kpi-val" style="color: #059669;">${bestRun ? `${escapeHtml(bestRun.score)} (${parseRecordPct(bestRun)}%)` : "--"}</span>
-        <span class="report-kpi-sub">${bestRun ? escapeHtml(bestRun.title) : "No runs yet"}</span>
+        <span class="report-kpi-sub">${bestRun ? escapeHtml(bestRun.title) : "No graded runs yet"}</span>
       </div>
     `;
   }
@@ -4314,14 +5178,20 @@ function renderBoardExamView() {
         r.deckId === "board_exam_comprehensive_all" ||
         /comprehensive board exam/i.test(r.title || "")
     );
+    const gradedComp = compRecords.filter((r) => !r.isPendingRecheck && r.percentage !== "Pending");
     const compAvg =
-      compRecords.length > 0
-        ? Math.round(compRecords.reduce((acc, r) => acc + parseRecordPct(r), 0) / compRecords.length)
+      gradedComp.length > 0
+        ? Math.round(gradedComp.reduce((acc, r) => acc + parseRecordPct(r), 0) / gradedComp.length)
         : null;
-    const compLast = compRecords.length > 0 ? `${compRecords[0].score} (${parseRecordPct(compRecords[0])}%)` : "Not taken";
+    const compLast =
+      compRecords.length === 0
+        ? "Not taken"
+        : compRecords[0].isPendingRecheck
+        ? "Pending Recheck"
+        : `${compRecords[0].score} (${parseRecordPct(compRecords[0])}%)`;
     const compHigh =
-      compRecords.length > 0
-        ? `${Math.max(...compRecords.map(parseRecordPct))}%`
+      gradedComp.length > 0
+        ? `${Math.max(...gradedComp.map(parseRecordPct))}%`
         : "--";
 
     compCardEl.innerHTML = `
@@ -4365,7 +5235,7 @@ function renderBoardExamView() {
   const subjListEl = document.getElementById("board-exam-subjects-list");
   if (subjListEl) {
     if (subjectNames.length === 0) {
-      subjListEl.innerHTML = `<p style="color: var(--text-muted); font-size: 0.9rem;">No active subjects available in your library.</p>`;
+      subjListEl.innerHTML = `<p style="color: var(--text-muted); font-size: 0.9rem;">No active standard subjects available in your library.</p>`;
     } else {
       subjListEl.innerHTML = `<div class="board-exam-subject-grid">${subjectNames
         .map((subjectName) => {
@@ -4378,14 +5248,20 @@ function renderBoardExamView() {
               r.boardExamScope !== "comprehensive" &&
               r.deckId !== "board_exam_comprehensive_all"
           );
+          const gradedSubj = subjRecs.filter((r) => !r.isPendingRecheck && r.percentage !== "Pending");
 
           const avg =
-            subjRecs.length > 0
-              ? Math.round(subjRecs.reduce((acc, r) => acc + parseRecordPct(r), 0) / subjRecs.length)
+            gradedSubj.length > 0
+              ? Math.round(gradedSubj.reduce((acc, r) => acc + parseRecordPct(r), 0) / gradedSubj.length)
               : null;
-          const lastStr = subjRecs.length > 0 ? `${subjRecs[0].score} (${parseRecordPct(subjRecs[0])}%)` : "Not taken";
-          const highStr = subjRecs.length > 0 ? `${Math.max(...subjRecs.map(parseRecordPct))}%` : "--";
-          const lowStr = subjRecs.length > 0 ? `${Math.min(...subjRecs.map(parseRecordPct))}%` : "--";
+          const lastStr =
+            subjRecs.length === 0
+              ? "Not taken"
+              : subjRecs[0].isPendingRecheck
+              ? "Pending Recheck"
+              : `${subjRecs[0].score} (${parseRecordPct(subjRecs[0])}%)`;
+          const highStr = gradedSubj.length > 0 ? `${Math.max(...gradedSubj.map(parseRecordPct))}%` : "--";
+          const lowStr = gradedSubj.length > 0 ? `${Math.min(...gradedSubj.map(parseRecordPct))}%` : "--";
 
           return `
             <div class="board-exam-subject-card" style="border-left: 4px solid ${accent};">
@@ -4475,14 +5351,23 @@ function renderBoardExamHistoryTable() {
   tbody.innerHTML = boardRecords
     .map((r, idx) => {
       const recordId = r.id || `rec_${idx}`;
+      const isPending = !!r.isPendingRecheck || r.percentage === "Pending";
       const pct = parseRecordPct(r);
       const modeLabel = r.mode === "paper" ? "Pen & Paper" : "On Device";
+      const pendingBadge = isPending
+        ? `<span class="review-item-badge badge-pending" style="margin-left: 6px;">Pending Recheck</span>`
+        : "";
+      const scoreCell = isPending ? `-- / ${r.questions ? r.questions.length : 0}` : escapeHtml(r.score);
+      const accCell = isPending
+        ? `<span style="color: #b45309; font-weight: 800;">Ungraded</span>`
+        : `<span style="color: var(--primary); font-weight: 800;">${pct}%</span>`;
+
       return `
         <tr onclick="if(!event.target.closest('button')) openFullAttemptReview('${recordId}', 'board-exam')">
-          <td><strong>${escapeHtml(r.title)}</strong></td>
+          <td><strong>${escapeHtml(r.title)}</strong>${pendingBadge}</td>
           <td>${escapeHtml(r.date)}</td>
-          <td>${escapeHtml(r.score)}</td>
-          <td><span style="color: var(--primary); font-weight: 800;">${pct}%</span></td>
+          <td>${scoreCell}</td>
+          <td>${accCell}</td>
           <td>${modeLabel}</td>
           <td style="text-align: center; white-space: nowrap;">
             <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.78rem; margin-right: 4px;" type="button" onclick="openRecheckRecordModal('${recordId}')" title="Recheck / Grade Score">✏️ Recheck</button>
