@@ -266,6 +266,17 @@
                 <span class="mp-pos-tag" id="mp-partner-pos">--</span>
               </div>
             </div>
+			
+			<!-- Multiplayer Reaction Bar & Floating Pop-Up -->
+            <div id="mp-reaction-bar" class="mp-reaction-bar" style="display: none;">
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('🔥')">🔥</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('💀')">💀</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('👀')">👀</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('😂')">😂</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('🤝')">🤝</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('❓')">❓</button>
+            </div>
+            <div id="mp-floating-popups" class="mp-floating-popups" aria-live="polite"></div>
 
             <!-- Standard Segmented Progress Bar -->
             <div id="quiz-progress-segments-track" class="quiz-progress-segments"></div>

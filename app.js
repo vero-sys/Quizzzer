@@ -5816,22 +5816,24 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
     config: { broadcast: { self: false } },
   });
 
+  const buildRoomBundlePayload = () => ({
+    quiz: activeQuizInstance,
+    syncLocked: mpState.syncLocked,
+    hostProfile: {
+      name: mpState.profile.name,
+      avatar: mpState.profile.avatar,
+      currentIdx: currentQuestionIdx,
+      answeredMap: userAnswers,
+      submitted: mpState.selfSubmitted,
+    },
+  });
+
   ch.on("broadcast", { event: "sync_request" }, () => {
     if (mpState.role === "host" && activeQuizInstance) {
       ch.send({
         type: "broadcast",
         event: "room_bundle",
-        payload: {
-          quiz: activeQuizInstance,
-          syncLocked: mpState.syncLocked,
-          hostProfile: {
-            name: mpState.profile.name,
-            avatar: mpState.profile.avatar,
-            currentIdx: currentQuestionIdx,
-            answeredMap: userAnswers,
-            submitted: mpState.selfSubmitted,
-          },
-        },
+        payload: buildRoomBundlePayload(),
       });
     }
   });
@@ -5839,6 +5841,7 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
   ch.on("broadcast", { event: "room_bundle" }, ({ payload }) => {
     if (!payload || !payload.quiz) return;
     mpState.syncLocked = !!payload.syncLocked;
+
     if (payload.hostProfile) {
       mpState.partner = {
         name: payload.hostProfile.name || "Host",
@@ -5904,7 +5907,6 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
       percentage: Number(payload.percentage) || 0,
     };
 
-    // Update saved local record with partner's final standing if self already submitted
     if (mpState.selfSubmitted && mpState.selfRecordId) {
       try {
         const recs = JSON.parse(localStorage.getItem("quiz_records") || "[]");
@@ -5939,6 +5941,16 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
     updateMultiplayerHud();
   });
 
+  ch.on("broadcast", { event: "player_reaction" }, ({ payload }) => {
+    if (!payload || !payload.emoji) return;
+    showFloatingReactionPopup(
+      payload.avatar || "🦊",
+      payload.name || "Partner",
+      payload.emoji,
+      payload.questionIdx
+    );
+  });
+
   await ch.subscribe((status) => {
     if (status === "SUBSCRIBED") {
       broadcastMultiplayerProgress(false);
@@ -5946,17 +5958,7 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
         ch.send({
           type: "broadcast",
           event: "room_bundle",
-          payload: {
-            quiz: hostedQuiz,
-            syncLocked: mpState.syncLocked,
-            hostProfile: {
-              name: mpState.profile.name,
-              avatar: mpState.profile.avatar,
-              currentIdx: currentQuestionIdx,
-              answeredMap: userAnswers,
-              submitted: mpState.selfSubmitted,
-            },
-          },
+          payload: buildRoomBundlePayload(),
         });
       }
     }
@@ -5966,6 +5968,8 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
 }
 
 function activateMultiplayerRunnerUI(enabled) {
+  const rxBar = document.getElementById("mp-reaction-bar");
+  if (rxBar) rxBar.style.display = enabled ? "flex" : "none";
   const hud = document.getElementById("mp-runner-hud");
   const syncBtn = document.getElementById("btn-mp-sync-lock");
   if (hud) hud.style.display = enabled ? "flex" : "none";
@@ -6163,4 +6167,45 @@ async function leaveMultiplayerSession() {
   }
 
   finishAndReturnToLibrary();
+}
+
+
+let lastMpReactionSentAt = 0;
+
+function sendMultiplayerReaction(emoji) {
+  if (!mpState.active || !mpState.channel || !emoji) return;
+  const now = Date.now();
+  if (now - lastMpReactionSentAt < 650) return;
+  lastMpReactionSentAt = now;
+
+  const payload = {
+    name: mpState.profile.name || "You",
+    avatar: mpState.profile.avatar || "🦁",
+    emoji,
+    questionIdx: currentQuestionIdx,
+  };
+
+  showFloatingReactionPopup(payload.avatar, payload.name, payload.emoji, payload.questionIdx);
+  mpState.channel.send({
+    type: "broadcast",
+    event: "player_reaction",
+    payload,
+  });
+}
+
+function showFloatingReactionPopup(avatar, name, emoji, qIdx = null) {
+  const host = document.getElementById("mp-floating-popups");
+  if (!host) return;
+
+  const toast = document.createElement("div");
+  toast.className = "mp-reaction-toast";
+  const qLabel = typeof qIdx === "number" ? ` · Q${qIdx + 1}` : "";
+  toast.innerHTML = `
+    <span>${escapeHtml(avatar)} <strong>${escapeHtml(name)}</strong></span>
+    <span class="mp-toast-emoji">${escapeHtml(emoji)}</span>
+    <span class="mp-toast-meta">${escapeHtml(qLabel)}</span>
+  `;
+
+  host.appendChild(toast);
+  setTimeout(() => toast.remove(), 2150);
 }
