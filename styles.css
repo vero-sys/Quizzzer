@@ -1816,6 +1816,12 @@ td:last-child {
   box-shadow: 0 0 0 2px var(--primary) inset !important;
 }
 
+.mode-card-btn input {
+  user-select: auto !important;
+  -webkit-user-select: auto !important;
+  cursor: text !important;
+}
+
 #paper-items-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

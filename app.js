@@ -1515,7 +1515,7 @@ function openSpeedLaunchModal(quizId) {
   }
 
   if (isCustomSpeedPaceActive) {
-    activateCustomSpeedPace();
+    activateCustomSpeedPace(false);
   } else {
     selectSpeedPace(selectedSpeedPaceSec || 6);
   }
@@ -1544,7 +1544,7 @@ function selectSpeedPace(seconds) {
   });
 }
 
-function activateCustomSpeedPace() {
+function activateCustomSpeedPace(shouldFocus = false) {
   isCustomSpeedPaceActive = true;
   const customInput = document.getElementById("speed-custom-sec-input");
   let val = customInput ? parseInt(customInput.value, 10) : customSpeedPaceSec;
@@ -1556,6 +1556,11 @@ function activateCustomSpeedPace() {
   document.querySelectorAll(".speed-pace-btn").forEach((btn) => {
     btn.classList.toggle("selected", btn.dataset.sec === "custom");
   });
+
+  if (shouldFocus && customInput) {
+    customInput.focus();
+    customInput.select();
+  }
 }
 
 function updateCustomSpeedPace(rawVal) {
