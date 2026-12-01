@@ -266,13 +266,13 @@
                 <span class="mp-pos-tag" id="mp-partner-pos">--</span>
               </div>
             </div>
-			
-			<!-- Multiplayer Reaction Bar & Floating Pop-Up -->
+
+            <!-- Multiplayer Reaction Bar & Floating Pop-Up -->
             <div id="mp-reaction-bar" class="mp-reaction-bar" style="display: none;">
               <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('🔥')">🔥</button>
               <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('💀')">💀</button>
               <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('👀')">👀</button>
-              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('😂')">😂</button>
+              <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('🎯')">🎯</button>
               <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('🤝')">🤝</button>
               <button type="button" class="mp-emoji-btn" onclick="sendMultiplayerReaction('❓')">❓</button>
             </div>
@@ -823,7 +823,12 @@
             <h3>👥 Multiplayer Mode</h3>
             <p class="subtitle">2-device real-time standard quiz session. Free pace by default with optional Sync Lock, live partner locator, and no Mistake Bank logging.</p>
           </div>
-          <div id="mp-lobby-status-badge" class="mp-conn-pill is-idle">● Ready</div>
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <div id="mp-lobby-status-badge" class="mp-conn-pill is-idle">● Ready</div>
+            <button type="button" class="btn btn-danger" style="padding: 7px 14px; font-size: 0.8rem;" onclick="terminateAllMultiplayerConnections('Maintenance: All connections terminated.')">
+              🛠️ Terminate All Connections
+            </button>
+          </div>
         </div>
 
         <!-- Profile Card: Nickname & Avatar Selector -->

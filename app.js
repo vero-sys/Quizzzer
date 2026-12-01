@@ -5517,6 +5517,47 @@ function renderBoardExamHistoryTable() {
 /* --------------------------------------------------------------------------
    19. REAL-TIME 2-DEVICE MULTIPLAYER MODE (SUPABASE BROADCAST & PRESENCE)
    -------------------------------------------------------------------------- */
+const MP_HANDSHAKE_TIMEOUT_MS = 15000; // 15s incomplete handshake timeout
+const MP_RETRY_INTERVAL_MS = 2500;
+const MP_MAX_SESSION_MS = 2 * 60 * 60 * 1000; // 2 hours hard limit
+
+let mpSessionEpoch = 0;
+let mpHandshakeTimeoutId = null;
+let mpRetryIntervalId = null;
+let mpTwoHourTimeoutId = null;
+let mpSessionGuardIntervalId = null;
+let lastMpReactionSentAt = 0;
+const mpChannelRegistry = new Set();
+
+function clearAllMultiplayerTimers() {
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  if (mpRetryIntervalId) {
+    clearInterval(mpRetryIntervalId);
+    mpRetryIntervalId = null;
+  }
+  if (mpTwoHourTimeoutId) {
+    clearTimeout(mpTwoHourTimeoutId);
+    mpTwoHourTimeoutId = null;
+  }
+  if (mpSessionGuardIntervalId) {
+    clearInterval(mpSessionGuardIntervalId);
+    mpSessionGuardIntervalId = null;
+  }
+}
+
+function setMpStatusBadge(mode, text) {
+  const badge = document.getElementById("mp-lobby-status-badge");
+  if (!badge) return;
+  badge.className = "mp-conn-pill";
+  if (mode === "loading") badge.classList.add("is-loading");
+  else if (mode === "live") badge.classList.add("is-live");
+  else if (mode === "error") badge.classList.add("is-error");
+  badge.innerText = text;
+}
+
 function loadMpProfile() {
   try {
     const saved = JSON.parse(localStorage.getItem("quizhub_mp_profile") || "null");
@@ -5690,6 +5731,77 @@ function generateMpRoomCode() {
   return code;
 }
 
+async function teardownPreviousMpConnection(epochAtStart) {
+  clearAllMultiplayerTimers();
+  const oldChannel = mpState.channel;
+  mpState.channel = null;
+  if (oldChannel && epochAtStart === mpSessionEpoch) {
+    mpChannelRegistry.delete(oldChannel);
+    try {
+      await sb.removeChannel(oldChannel);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+function armTwoHourSessionLimit(epoch) {
+  const startedAt = Date.now();
+  mpState.sessionStartedAt = startedAt;
+
+  mpTwoHourTimeoutId = setTimeout(() => {
+    if (epoch === mpSessionEpoch && mpState.active) {
+      detachMultiplayerOnly("Session ended after 2-hour limit.");
+    }
+  }, MP_MAX_SESSION_MS);
+
+  mpSessionGuardIntervalId = setInterval(() => {
+    if (epoch !== mpSessionEpoch || !mpState.active) {
+      clearAllMultiplayerTimers();
+      return;
+    }
+    if (Date.now() - startedAt >= MP_MAX_SESSION_MS) {
+      detachMultiplayerOnly("Session ended after 2-hour limit.");
+    }
+  }, 30000);
+}
+
+function armIncompleteHandshakeGuard(epoch, code, onExpire) {
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  mpHandshakeTimeoutId = setTimeout(async () => {
+    if (epoch !== mpSessionEpoch) return;
+    await teardownPreviousMpConnection(epoch);
+    mpState.active = false;
+    mpState.role = null;
+    mpState.roomCode = "";
+    activateMultiplayerRunnerUI(false);
+    setMpStatusBadge("error", "● Handshake Timed Out");
+    showStatus(
+      "mp-lobby-status-msg",
+      `Handshake for room ${code} did not complete within ${Math.round(MP_HANDSHAKE_TIMEOUT_MS / 1000)}s and was terminated.`,
+      "error"
+    );
+    if (typeof onExpire === "function") onExpire();
+  }, MP_HANDSHAKE_TIMEOUT_MS);
+}
+
+function completeHandshakeState(epoch, code) {
+  if (epoch !== mpSessionEpoch) return;
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  if (mpRetryIntervalId) {
+    clearInterval(mpRetryIntervalId);
+    mpRetryIntervalId = null;
+  }
+  setMpStatusBadge("live", `● Live (${code})`);
+  showStatus("mp-lobby-status-msg", `Connected and synced to room ${code}.`, "success");
+}
+
 async function createAndHostMultiplayerRoom() {
   saveMpProfileFromUI();
   const pool = getSelectedMpHostPool();
@@ -5752,8 +5864,6 @@ async function createAndHostMultiplayerRoom() {
   };
 
   const code = generateMpRoomCode();
-  await connectMultiplayerChannel(code, "host", quizInstance);
-
   const roomBox = document.getElementById("mp-host-room-box");
   const codeDisp = document.getElementById("mp-active-code-display");
   if (roomBox) roomBox.style.display = "flex";
@@ -5761,7 +5871,7 @@ async function createAndHostMultiplayerRoom() {
 
   switchView("take");
   startQuizSession(quizInstance, "device");
-  activateMultiplayerRunnerUI(true);
+  await connectMultiplayerChannel(code, "host", quizInstance);
 }
 
 async function joinMultiplayerRoom() {
@@ -5774,29 +5884,12 @@ async function joinMultiplayerRoom() {
 
   showStatus("mp-lobby-status-msg", `Connecting to room ${codeRaw}...`, "success");
   await connectMultiplayerChannel(codeRaw, "joiner", null);
-
-  // Request active quiz bundle & state from host
-  if (mpState.channel) {
-    mpState.channel.send({
-      type: "broadcast",
-      event: "sync_request",
-      payload: {
-        name: mpState.profile.name,
-        avatar: mpState.profile.avatar,
-      },
-    });
-  }
 }
 
 async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
-  if (mpState.channel) {
-    try {
-      await sb.removeChannel(mpState.channel);
-    } catch {
-      // Ignore cleanup errors
-    }
-    mpState.channel = null;
-  }
+  const epoch = ++mpSessionEpoch;
+  await teardownPreviousMpConnection(epoch);
+  if (epoch !== mpSessionEpoch) return;
 
   mpState.active = true;
   mpState.role = role;
@@ -5806,17 +5899,19 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
   mpState.selfSubmitted = false;
   mpState.selfRecordId = null;
 
-  const statusBadge = document.getElementById("mp-lobby-status-badge");
-  if (statusBadge) {
-    statusBadge.className = "mp-conn-pill is-live";
-    statusBadge.innerText = `● Live (${code})`;
-  }
+  setMpStatusBadge("loading", `⏳ Loading (${code})...`);
+  armTwoHourSessionLimit(epoch);
+  armIncompleteHandshakeGuard(epoch, code);
 
   const ch = sb.channel(`quizhub-mp-${code}`, {
     config: { broadcast: { self: false } },
   });
+  mpChannelRegistry.add(ch);
 
-  const buildRoomBundlePayload = () => ({
+  const buildRoomBundlePayload = (requestId = null) => ({
+    epoch,
+    requestId,
+    handshakeComplete: true,
     quiz: activeQuizInstance,
     syncLocked: mpState.syncLocked,
     hostProfile: {
@@ -5828,18 +5923,19 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
     },
   });
 
-  ch.on("broadcast", { event: "sync_request" }, () => {
+  ch.on("broadcast", { event: "sync_request" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active) return;
     if (mpState.role === "host" && activeQuizInstance) {
       ch.send({
         type: "broadcast",
         event: "room_bundle",
-        payload: buildRoomBundlePayload(),
+        payload: buildRoomBundlePayload(payload?.requestId || null),
       });
     }
   });
 
   ch.on("broadcast", { event: "room_bundle" }, ({ payload }) => {
-    if (!payload || !payload.quiz) return;
+    if (epoch !== mpSessionEpoch || !payload || !payload.quiz) return;
     mpState.syncLocked = !!payload.syncLocked;
 
     if (payload.hostProfile) {
@@ -5852,18 +5948,21 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
       };
     }
 
+    completeHandshakeState(epoch, code);
+
     if (!activeQuizInstance || activeQuizInstance.id !== payload.quiz.id) {
       switchView("take");
       startQuizSession(payload.quiz, "device");
       activateMultiplayerRunnerUI(true);
     } else {
+      activateMultiplayerRunnerUI(true);
       renderActiveQuestion();
       updateMultiplayerHud();
     }
   });
 
   ch.on("broadcast", { event: "player_progress" }, ({ payload }) => {
-    if (!payload) return;
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload) return;
     const prevPartner = mpState.partner || {};
     mpState.partner = {
       ...prevPartner,
@@ -5893,7 +5992,7 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
   });
 
   ch.on("broadcast", { event: "player_submitted" }, ({ payload }) => {
-    if (!payload) return;
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload) return;
     const prevPartner = mpState.partner || {};
     mpState.partner = {
       ...prevPartner,
@@ -5942,7 +6041,7 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
   });
 
   ch.on("broadcast", { event: "player_reaction" }, ({ payload }) => {
-    if (!payload || !payload.emoji) return;
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload || !payload.emoji) return;
     showFloatingReactionPopup(
       payload.avatar || "🦊",
       payload.name || "Partner",
@@ -5951,16 +6050,43 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
     );
   });
 
+  ch.on("broadcast", { event: "room_terminated" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch) return;
+    detachMultiplayerOnly(payload?.reason || "Multiplayer session terminated.");
+  });
+
   await ch.subscribe((status) => {
+    if (epoch !== mpSessionEpoch) return;
     if (status === "SUBSCRIBED") {
-      broadcastMultiplayerProgress(false);
       if (role === "host" && hostedQuiz) {
+        activateMultiplayerRunnerUI(true);
+        completeHandshakeState(epoch, code);
         ch.send({
           type: "broadcast",
           event: "room_bundle",
-          payload: buildRoomBundlePayload(),
+          payload: buildRoomBundlePayload(null),
         });
+        broadcastMultiplayerProgress(false);
+      } else if (role === "joiner") {
+        const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const sendSyncPing = () => {
+          if (epoch !== mpSessionEpoch || !mpState.active) return;
+          ch.send({
+            type: "broadcast",
+            event: "sync_request",
+            payload: {
+              epoch,
+              requestId: reqId,
+              name: mpState.profile.name,
+              avatar: mpState.profile.avatar,
+            },
+          });
+        };
+        sendSyncPing();
+        mpRetryIntervalId = setInterval(sendSyncPing, MP_RETRY_INTERVAL_MS);
       }
+    } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+      setMpStatusBadge("error", "● Disconnected");
     }
   });
 
@@ -5968,11 +6094,11 @@ async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
 }
 
 function activateMultiplayerRunnerUI(enabled) {
-  const rxBar = document.getElementById("mp-reaction-bar");
-  if (rxBar) rxBar.style.display = enabled ? "flex" : "none";
   const hud = document.getElementById("mp-runner-hud");
+  const rxBar = document.getElementById("mp-reaction-bar");
   const syncBtn = document.getElementById("btn-mp-sync-lock");
   if (hud) hud.style.display = enabled ? "flex" : "none";
+  if (rxBar) rxBar.style.display = enabled ? "flex" : "none";
   if (syncBtn) syncBtn.style.display = enabled ? "inline-flex" : "none";
   updateMpSyncLockButtonUI();
   updateMultiplayerHud();
@@ -5989,7 +6115,6 @@ function toggleMultiplayerSyncLock() {
   if (!mpState.active) return;
   mpState.syncLocked = !mpState.syncLocked;
   updateMpSyncLockButtonUI();
-  // When turning Sync Lock ON, jump partner to current question so both stay aligned
   broadcastMultiplayerProgress(mpState.syncLocked);
 }
 
@@ -5999,6 +6124,7 @@ function broadcastMultiplayerProgress(forceJump = false) {
     type: "broadcast",
     event: "player_progress",
     payload: {
+      epoch: mpSessionEpoch,
       name: mpState.profile.name,
       avatar: mpState.profile.avatar,
       currentIdx: currentQuestionIdx,
@@ -6016,6 +6142,7 @@ function broadcastMultiplayerSubmission(score, total, percentage, answersObj) {
     type: "broadcast",
     event: "player_submitted",
     payload: {
+      epoch: mpSessionEpoch,
       name: mpState.profile.name,
       avatar: mpState.profile.avatar,
       currentIdx: currentQuestionIdx,
@@ -6026,6 +6153,45 @@ function broadcastMultiplayerSubmission(score, total, percentage, answersObj) {
       percentage,
     },
   });
+}
+
+function sendMultiplayerReaction(emoji) {
+  if (!mpState.active || !mpState.channel || !emoji) return;
+  const now = Date.now();
+  if (now - lastMpReactionSentAt < 650) return;
+  lastMpReactionSentAt = now;
+
+  const payload = {
+    epoch: mpSessionEpoch,
+    name: mpState.profile.name || "You",
+    avatar: mpState.profile.avatar || "🦁",
+    emoji,
+    questionIdx: currentQuestionIdx,
+  };
+
+  showFloatingReactionPopup(payload.avatar, payload.name, payload.emoji, payload.questionIdx);
+  mpState.channel.send({
+    type: "broadcast",
+    event: "player_reaction",
+    payload,
+  });
+}
+
+function showFloatingReactionPopup(avatar, name, emoji, qIdx = null) {
+  const host = document.getElementById("mp-floating-popups");
+  if (!host) return;
+
+  const toast = document.createElement("div");
+  toast.className = "mp-reaction-toast";
+  const qLabel = typeof qIdx === "number" ? ` · Q${qIdx + 1}` : "";
+  toast.innerHTML = `
+    <span>${escapeHtml(avatar)} <strong>${escapeHtml(name)}</strong></span>
+    <span class="mp-toast-emoji">${escapeHtml(emoji)}</span>
+    <span class="mp-toast-meta">${escapeHtml(qLabel)}</span>
+  `;
+
+  host.appendChild(toast);
+  setTimeout(() => toast.remove(), 2150);
 }
 
 function updateMultiplayerHud() {
@@ -6137,14 +6303,10 @@ function copyMultiplayerRoomCode(btnEl) {
   });
 }
 
-async function leaveMultiplayerSession() {
-  if (mpState.channel) {
-    try {
-      await sb.removeChannel(mpState.channel);
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
+// Detaches multiplayer cleanly without kicking the user out of an active quiz runner
+function detachMultiplayerOnly(reasonText = "Multiplayer detached.") {
+  clearAllMultiplayerTimers();
+  const ch = mpState.channel;
   mpState.active = false;
   mpState.role = null;
   mpState.roomCode = "";
@@ -6154,58 +6316,72 @@ async function leaveMultiplayerSession() {
   mpState.selfSubmitted = false;
   mpState.selfRecordId = null;
 
+  if (ch) {
+    mpChannelRegistry.delete(ch);
+    try {
+      sb.removeChannel(ch);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
   activateMultiplayerRunnerUI(false);
-  const h2hPanel = document.getElementById("mp-head-to-head-panel");
-  if (h2hPanel) h2hPanel.style.display = "none";
   const roomBox = document.getElementById("mp-host-room-box");
   if (roomBox) roomBox.style.display = "none";
 
-  const statusBadge = document.getElementById("mp-lobby-status-badge");
-  if (statusBadge) {
-    statusBadge.className = "mp-conn-pill";
-    statusBadge.innerText = "● Ready";
+  setMpStatusBadge("idle", "● Detached");
+  showStatus("mp-lobby-status-msg", reasonText, "error");
+
+  if (activeQuizInstance && document.getElementById("quiz-active-runner")?.style.display !== "none") {
+    renderActiveQuestion();
+  }
+}
+
+async function terminateAllMultiplayerConnections(reasonText = "Maintenance: All multiplayer connections terminated.") {
+  ++mpSessionEpoch;
+  clearAllMultiplayerTimers();
+
+  if (mpState.channel) {
+    try {
+      mpState.channel.send({
+        type: "broadcast",
+        event: "room_terminated",
+        payload: { reason: reasonText },
+      });
+    } catch {
+      // Ignore send errors
+    }
   }
 
+  const channelsToRemove = new Set(mpChannelRegistry);
+  if (mpState.channel) channelsToRemove.add(mpState.channel);
+  try {
+    const allSbChannels = sb.getChannels ? sb.getChannels() : [];
+    allSbChannels.forEach((c) => {
+      if (c && typeof c.topic === "string" && c.topic.includes("quizhub-mp-")) {
+        channelsToRemove.add(c);
+      }
+    });
+  } catch {
+    // Ignore channel list errors
+  }
+
+  mpChannelRegistry.clear();
+  for (const c of channelsToRemove) {
+    try {
+      await sb.removeChannel(c);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  detachMultiplayerOnly(reasonText);
+  setMpStatusBadge("idle", "● Ready");
+}
+
+async function leaveMultiplayerSession() {
+  await terminateAllMultiplayerConnections("Left multiplayer room.");
+  const h2hPanel = document.getElementById("mp-head-to-head-panel");
+  if (h2hPanel) h2hPanel.style.display = "none";
   finishAndReturnToLibrary();
-}
-
-
-let lastMpReactionSentAt = 0;
-
-function sendMultiplayerReaction(emoji) {
-  if (!mpState.active || !mpState.channel || !emoji) return;
-  const now = Date.now();
-  if (now - lastMpReactionSentAt < 650) return;
-  lastMpReactionSentAt = now;
-
-  const payload = {
-    name: mpState.profile.name || "You",
-    avatar: mpState.profile.avatar || "🦁",
-    emoji,
-    questionIdx: currentQuestionIdx,
-  };
-
-  showFloatingReactionPopup(payload.avatar, payload.name, payload.emoji, payload.questionIdx);
-  mpState.channel.send({
-    type: "broadcast",
-    event: "player_reaction",
-    payload,
-  });
-}
-
-function showFloatingReactionPopup(avatar, name, emoji, qIdx = null) {
-  const host = document.getElementById("mp-floating-popups");
-  if (!host) return;
-
-  const toast = document.createElement("div");
-  toast.className = "mp-reaction-toast";
-  const qLabel = typeof qIdx === "number" ? ` · Q${qIdx + 1}` : "";
-  toast.innerHTML = `
-    <span>${escapeHtml(avatar)} <strong>${escapeHtml(name)}</strong></span>
-    <span class="mp-toast-emoji">${escapeHtml(emoji)}</span>
-    <span class="mp-toast-meta">${escapeHtml(qLabel)}</span>
-  `;
-
-  host.appendChild(toast);
-  setTimeout(() => toast.remove(), 2150);
 }

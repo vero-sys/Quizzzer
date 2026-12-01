@@ -2806,6 +2806,18 @@ td:last-child {
   }
 }
 
+.mp-conn-pill.is-loading {
+  background: var(--amber-bg);
+  border-color: var(--amber);
+  color: #b45309;
+}
+
+.mp-conn-pill.is-error {
+  background: var(--red-bg);
+  border-color: #fca5a5;
+  color: var(--red);
+}
+
 .mp-reaction-bar {
   display: flex;
   align-items: center;
