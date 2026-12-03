@@ -9,10 +9,81 @@ const SUPABASE_URL = "https://uvxtokjdedebpuasvbyk.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_xOAPwp8cUxAYmG9CjoiNFQ_XOjNXQ25";
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-const PERSONAL_AUTH_CONFIG = {
-  dummyEmail: "admin@quizhub.local",
-  getPassword: (pin) => `${pin}`,
+const MULTI_USER_AUTH_CONFIG = {
+  minPasswordLength: 6,
+  scopedKeys: new Set([
+    "quizzes",
+    "quiz_records",
+    "quiz_mistake_bank",
+    "quiz_subject_colors",
+    "quizhub_mp_profile",
+  ]),
 };
+
+let activeStorageUserId = null;
+
+function getScopedStorageKey(baseKey) {
+  if (!MULTI_USER_AUTH_CONFIG.scopedKeys.has(baseKey)) return baseKey;
+  return activeStorageUserId ? `${baseKey}__u_${activeStorageUserId}` : `${baseKey}__guest`;
+}
+
+(function installPerUserStorageIsolation() {
+  const origGetItem = Storage.prototype.getItem;
+  const origSetItem = Storage.prototype.setItem;
+  const origRemoveItem = Storage.prototype.removeItem;
+
+  Storage.prototype.getItem = function (key) {
+    if (this === window.localStorage && MULTI_USER_AUTH_CONFIG.scopedKeys.has(key)) {
+      return origGetItem.call(this, getScopedStorageKey(key));
+    }
+    return origGetItem.call(this, key);
+  };
+
+  Storage.prototype.setItem = function (key, value) {
+    if (this === window.localStorage && MULTI_USER_AUTH_CONFIG.scopedKeys.has(key)) {
+      return origSetItem.call(this, getScopedStorageKey(key), value);
+    }
+    return origSetItem.call(this, key, value);
+  };
+
+  Storage.prototype.removeItem = function (key) {
+    if (this === window.localStorage && MULTI_USER_AUTH_CONFIG.scopedKeys.has(key)) {
+      return origRemoveItem.call(this, getScopedStorageKey(key));
+    }
+    return origRemoveItem.call(this, key);
+  };
+
+  window.__rawLocalStorage = {
+    getItem: (k) => origGetItem.call(window.localStorage, k),
+    setItem: (k, v) => origSetItem.call(window.localStorage, k, v),
+    removeItem: (k) => origRemoveItem.call(window.localStorage, k),
+  };
+})();
+
+function migrateLegacyUnscopedDataOnce(targetUserId) {
+  const raw = window.__rawLocalStorage;
+  if (!raw) return;
+  const migrationFlag = "quizhub_legacy_migrated_v1";
+  if (raw.getItem(migrationFlag)) return;
+
+  const hasLegacy = Array.from(MULTI_USER_AUTH_CONFIG.scopedKeys).some((k) => raw.getItem(k) !== null);
+  if (!hasLegacy) {
+    raw.setItem(migrationFlag, "1");
+    return;
+  }
+
+  const suffix = targetUserId ? `__u_${targetUserId}` : "__guest";
+  MULTI_USER_AUTH_CONFIG.scopedKeys.forEach((baseKey) => {
+    const legacyVal = raw.getItem(baseKey);
+    if (legacyVal !== null) {
+      if (raw.getItem(`${baseKey}${suffix}`) === null) {
+        raw.setItem(`${baseKey}${suffix}`, legacyVal);
+      }
+      raw.removeItem(baseKey);
+    }
+  });
+  raw.setItem(migrationFlag, "1");
+}
 
 /* --------------------------------------------------------------------------
    2. GLOBAL APPLICATION STATE
@@ -53,6 +124,36 @@ let speedSessionPausedAccumMs = 0;
 let speedLastPauseStartedAt = 0;
 let lastCompletedSpeedConfig = null;
 
+
+// Multiplayer Mode State (Supports 3+ Concurrent Players per Room)
+const MP_CLIENT_ID = `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+let mpState = {
+  active: false,
+  role: null, // "host" | "joiner"
+  roomCode: "",
+  channel: null,
+  clientId: MP_CLIENT_ID,
+  syncLocked: false, // Free pace by default
+  profile: { name: "Player", avatar: "🦁" },
+  participants: {}, // { [clientId]: { clientId, name, avatar, role, currentIdx, answeredMap, submitted, score, total, percentage, lastSeenAt } }
+  selfSubmitted: false,
+  selfRecordId: null,
+  sessionStartedAt: 0,
+  get partner() {
+    const list = Object.values(this.participants || {});
+    return list.length > 0 ? list[0] : null;
+  },
+  set partner(val) {
+    if (!val) {
+      this.participants = {};
+      return;
+    }
+    const cid = val.clientId || "legacy_partner";
+    this.participants[cid] = { clientId: cid, ...val };
+  },
+};
+
 // Records & Table State
 let currentRecordsCache = [];
 let currentRecordsFilter = "all"; // "all" | "device" | "paper" | "speed"
@@ -67,6 +168,14 @@ let pendingDeleteRecordId = null;
    -------------------------------------------------------------------------- */
 document.addEventListener("DOMContentLoaded", async () => {
   initTheme();
+  injectMultiPlayerStyles();
+  upgradeAuthModalToMultiUser();
+
+  const { data: { session } } = await sb.auth.getSession();
+  currentUser = session?.user || null;
+  activeStorageUserId = currentUser?.id || null;
+  migrateLegacyUnscopedDataOnce(activeStorageUserId);
+
   initManualCreator();
   initBackgroundRunner();
   initAuthSession();
@@ -74,6 +183,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   await renderQuizList();
   await renderRecordsTable();
   populateUploadSubjectDatalist();
+  initMultiplayerLobby();
   updateDashboardMetrics();
 });
 
@@ -123,6 +233,8 @@ function switchView(viewName) {
     renderBoardExamView();
   } else if (viewName === "speed-test") {
     renderSpeedTestView();
+  } else if (viewName === "multiplayer") {
+    renderMultiplayerLobby();
   }
 
   closeSidebar();
@@ -271,16 +383,136 @@ Answer Key:
 }
 
 /* --------------------------------------------------------------------------
-   5. AUTHENTICATION & PIN PASSCODE MANAGEMENT
+   5. MULTI-USER AUTHENTICATION (EMAIL & PASSWORD SIGN IN / SIGN UP)
    -------------------------------------------------------------------------- */
+let authModalMode = "signin"; // "signin" | "signup"
+
+function upgradeAuthModalToMultiUser() {
+  const modal = document.getElementById("auth-modal");
+  if (!modal || modal.dataset.multiUserUpgraded === "1") return;
+  modal.dataset.multiUserUpgraded = "1";
+
+  const content = modal.querySelector(".modal-content");
+  if (!content) return;
+
+  content.style.maxWidth = "400px";
+  content.innerHTML = `
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+      <h4 id="auth-modal-heading" style="font-size: 1.25rem; font-weight: 800; color: var(--text-header); margin: 0;">Account Sign In</h4>
+      <button type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 0.8rem;" onclick="closeAuthModal()">✕</button>
+    </div>
+    <p id="auth-modal-subtext" class="subtitle" style="margin-bottom: 14px; font-size: 0.84rem; color: var(--text-muted);">
+      Sign in with your email and password to isolate your decks and sync with Supabase.
+    </p>
+
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; background: var(--surface-alt); padding: 4px; border-radius: var(--radius-pill); border: 1px solid var(--border-subtle);">
+      <button type="button" id="auth-tab-signin" class="summary-pill active" style="justify-content: center; width: 100%;" onclick="setAuthModalMode('signin')">
+        Sign In
+      </button>
+      <button type="button" id="auth-tab-signup" class="summary-pill" style="justify-content: center; width: 100%;" onclick="setAuthModalMode('signup')">
+        Create Account
+      </button>
+    </div>
+
+    <div class="form-group" style="margin-bottom: 12px;">
+      <label for="auth-email" style="font-size: 0.74rem;">Email Address</label>
+      <input
+        type="email"
+        id="auth-email"
+        placeholder="you@example.com"
+        autocomplete="email"
+        style="width: 100%; padding: 11px 14px; font-size: 0.94rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-input); box-sizing: border-box;"
+        onkeydown="if(event.key === 'Enter') document.getElementById('auth-password')?.focus()"
+      />
+    </div>
+
+    <div class="form-group" style="margin-bottom: 14px;">
+      <label for="auth-password" style="font-size: 0.74rem;">Password</label>
+      <input
+        type="password"
+        id="auth-password"
+        placeholder="Minimum 6 characters"
+        autocomplete="current-password"
+        style="width: 100%; padding: 11px 14px; font-size: 0.94rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-input); box-sizing: border-box;"
+        onkeydown="if(event.key === 'Enter') handleAuthLogin()"
+      />
+    </div>
+
+    <div id="auth-error-msg" style="color: var(--red, #e53e3e); font-size: 0.8rem; font-weight: 700; margin-bottom: 12px; display: none;"></div>
+    <div id="auth-info-msg" style="color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 8px 12px; font-size: 0.8rem; font-weight: 700; margin-bottom: 12px; display: none;"></div>
+
+    <button id="auth-submit-btn" class="btn" style="width: 100%; padding: 11px; font-weight: 700;" onclick="handleAuthLogin()">
+      Sign In
+    </button>
+  `;
+}
+
+function setAuthModalMode(mode) {
+  authModalMode = mode === "signup" ? "signup" : "signin";
+  const isSignup = authModalMode === "signup";
+
+  const tabSignIn = document.getElementById("auth-tab-signin");
+  const tabSignUp = document.getElementById("auth-tab-signup");
+  const heading = document.getElementById("auth-modal-heading");
+  const subtext = document.getElementById("auth-modal-subtext");
+  const submitBtn = document.getElementById("auth-submit-btn");
+  const passInput = document.getElementById("auth-password");
+  const errBox = document.getElementById("auth-error-msg");
+  const infoBox = document.getElementById("auth-info-msg");
+
+  if (tabSignIn) tabSignIn.classList.toggle("active", !isSignup);
+  if (tabSignUp) tabSignUp.classList.toggle("active", isSignup);
+  if (heading) heading.innerText = isSignup ? "Create New Account" : "Account Sign In";
+  if (subtext) {
+    subtext.innerText = isSignup
+      ? "Register an email and password to keep your own personal decks, scores, and cloud backups."
+      : "Sign in with your email and password to load your personal workspace and sync with Supabase.";
+  }
+  if (submitBtn) submitBtn.innerText = isSignup ? "Create Account" : "Sign In";
+  if (passInput) passInput.autocomplete = isSignup ? "new-password" : "current-password";
+  if (errBox) errBox.style.display = "none";
+  if (infoBox) infoBox.style.display = "none";
+}
+
+async function switchActiveUserWorkspace(user) {
+  const nextUserId = user?.id || null;
+  const changed = activeStorageUserId !== nextUserId;
+  activeStorageUserId = nextUserId;
+
+  if (nextUserId) {
+    migrateLegacyUnscopedDataOnce(nextUserId);
+  }
+
+  if (!changed) return;
+
+  // Reset in-memory caches so another user's data never bleeds across sessions
+  cachedDecks = [];
+  currentRecordsCache = [];
+  currentActiveAttemptRecord = null;
+  if (activeQuizInstance && !mpState.active) {
+    finishAndReturnToLibrary();
+  }
+
+  await renderQuizList();
+  await renderRecordsTable();
+  populateEditQuizDropdown();
+  populateUploadSubjectDatalist();
+  renderWeakSpotsBanner();
+  renderMultiplayerLobby();
+  updateDashboardMetrics();
+}
+
 async function initAuthSession() {
+  upgradeAuthModalToMultiUser();
   const { data: { session } } = await sb.auth.getSession();
   currentUser = session?.user || null;
+  activeStorageUserId = currentUser?.id || null;
   updateAuthSidebar(currentUser);
 
-  sb.auth.onAuthStateChange((_event, sessionState) => {
+  sb.auth.onAuthStateChange(async (_event, sessionState) => {
     currentUser = sessionState?.user || null;
     updateAuthSidebar(currentUser);
+    await switchActiveUserWorkspace(currentUser);
   });
 }
 
@@ -293,50 +525,111 @@ function handleAuthAction() {
 }
 
 function openAuthModal(callbackAfterLogin = null) {
+  upgradeAuthModalToMultiUser();
+  setAuthModalMode("signin");
   pendingAuthCallback = callbackAfterLogin;
+
   const modal = document.getElementById("auth-modal");
-  const pinInput = document.getElementById("auth-pin");
+  const emailInput = document.getElementById("auth-email");
+  const passInput = document.getElementById("auth-password");
   const errBox = document.getElementById("auth-error-msg");
+  const infoBox = document.getElementById("auth-info-msg");
 
   if (errBox) errBox.style.display = "none";
-  if (pinInput) pinInput.value = "";
+  if (infoBox) infoBox.style.display = "none";
+  if (emailInput) emailInput.value = "";
+  if (passInput) passInput.value = "";
   if (modal) modal.style.display = "flex";
 
-  setTimeout(() => pinInput?.focus(), 50);
+  setTimeout(() => emailInput?.focus(), 50);
 }
 
 function closeAuthModal() {
   const modal = document.getElementById("auth-modal");
-  const pinInput = document.getElementById("auth-pin");
+  const passInput = document.getElementById("auth-password");
   if (modal) modal.style.display = "none";
-  if (pinInput) pinInput.value = "";
+  if (passInput) passInput.value = "";
   pendingAuthCallback = null;
 }
 
 async function handleAuthLogin() {
-  const pinInput = document.getElementById("auth-pin");
-  const pin = pinInput ? pinInput.value.trim() : "";
+  const emailInput = document.getElementById("auth-email");
+  const passInput = document.getElementById("auth-password");
+  const submitBtn = document.getElementById("auth-submit-btn");
   const errBox = document.getElementById("auth-error-msg");
-  if (errBox) errBox.style.display = "none";
+  const infoBox = document.getElementById("auth-info-msg");
 
-  if (!pin) {
+  if (errBox) errBox.style.display = "none";
+  if (infoBox) infoBox.style.display = "none";
+
+  const email = (emailInput?.value || "").trim().toLowerCase();
+  const password = passInput?.value || "";
+
+  if (!email || !email.includes("@")) {
     if (errBox) {
-      errBox.innerText = "Please enter your passcode.";
+      errBox.innerText = "Please enter a valid email address.";
       errBox.style.display = "block";
     }
+    emailInput?.focus();
     return;
   }
 
+  if (password.length < MULTI_USER_AUTH_CONFIG.minPasswordLength) {
+    if (errBox) {
+      errBox.innerText = `Password must be at least ${MULTI_USER_AUTH_CONFIG.minPasswordLength} characters.`;
+      errBox.style.display = "block";
+    }
+    passInput?.focus();
+    return;
+  }
+
+  if (submitBtn) submitBtn.disabled = true;
+
   try {
+    if (authModalMode === "signup") {
+      const { data, error } = await sb.auth.signUp({
+        email,
+        password,
+      });
+
+      if (error) throw error;
+
+      // If email confirmation is disabled in Supabase, session is returned immediately
+      if (data?.session?.user) {
+        currentUser = data.session.user;
+        updateAuthSidebar(currentUser);
+        await switchActiveUserWorkspace(currentUser);
+        closeAuthModal();
+
+        if (typeof pendingAuthCallback === "function") {
+          const action = pendingAuthCallback;
+          pendingAuthCallback = null;
+          await action();
+        } else {
+          typeof showToast === "function"
+            ? showToast(`Welcome, ${email}! Account created.`)
+            : alert(`Welcome, ${email}! Account created.`);
+        }
+      } else {
+        if (infoBox) {
+          infoBox.innerText = "Account created! Please check your email inbox to confirm your address, then sign in.";
+          infoBox.style.display = "block";
+        }
+        setAuthModalMode("signin");
+      }
+      return;
+    }
+
     const { data, error } = await sb.auth.signInWithPassword({
-      email: PERSONAL_AUTH_CONFIG.dummyEmail,
-      password: PERSONAL_AUTH_CONFIG.getPassword(pin),
+      email,
+      password,
     });
 
-    if (error) throw new Error("Incorrect passcode.");
+    if (error) throw error;
 
     currentUser = data.user;
     updateAuthSidebar(currentUser);
+    await switchActiveUserWorkspace(currentUser);
     closeAuthModal();
 
     if (typeof pendingAuthCallback === "function") {
@@ -345,16 +638,17 @@ async function handleAuthLogin() {
       await action();
     } else {
       typeof showToast === "function"
-        ? showToast("Unlocked successfully!")
-        : alert("Unlocked successfully!");
+        ? showToast(`Signed in as ${currentUser.email}`)
+        : alert(`Signed in as ${currentUser.email}`);
     }
   } catch (err) {
     if (errBox) {
-      errBox.innerText = err.message || "Failed to unlock.";
+      errBox.innerText = err.message || "Authentication failed.";
       errBox.style.display = "block";
     }
   } finally {
-    if (pinInput) pinInput.value = "";
+    if (submitBtn) submitBtn.disabled = false;
+    if (passInput) passInput.value = "";
   }
 }
 
@@ -365,11 +659,13 @@ async function handleAuthLogout() {
 
     currentUser = null;
     updateAuthSidebar(null);
+    await switchActiveUserWorkspace(null);
+
     typeof showToast === "function"
-      ? showToast("Locked. Switched to guest mode.")
-      : alert("Locked. Switched to guest mode.");
+      ? showToast("Signed out. Switched to Guest workspace.")
+      : alert("Signed out. Switched to Guest workspace.");
   } catch (err) {
-    console.error("Lock/Sign-out failed:", err);
+    console.error("Sign-out failed:", err);
     typeof showToast === "function"
       ? showToast("Sign out failed: " + err.message)
       : alert("Sign out failed: " + err.message);
@@ -382,11 +678,12 @@ function updateAuthSidebar(user) {
   if (!labelEl || !btnEl) return;
 
   if (user) {
-    labelEl.textContent = "Lock Session";
-    btnEl.title = "Cloud access unlocked";
+    const shortName = user.email ? user.email.split("@")[0] : "Account";
+    labelEl.textContent = `Sign Out (${shortName})`;
+    btnEl.title = `Signed in as ${user.email || user.id}`;
   } else {
-    labelEl.textContent = "Unlock (PIN)";
-    btnEl.title = "Enter PIN to access cloud sync";
+    labelEl.textContent = "Sign In / Sign Up";
+    btnEl.title = "Sign in or create an account for personal cloud sync";
   }
 }
 
@@ -2138,8 +2435,25 @@ function renderSegmentedProgressBar() {
       renderActiveQuestion();
     };
 
+    if (mpState.active && mpState.participants) {
+      const playersHere = Object.values(mpState.participants).filter(
+        (p) => Number(p.currentIdx) === i
+      );
+      if (playersHere.length > 0) {
+        const avBadge =
+          playersHere.length <= 2
+            ? playersHere.map((p) => p.avatar || "🦊").join("")
+            : `${playersHere[0].avatar || "🦊"}+${playersHere.length - 1}`;
+        const namesList = playersHere.map((p) => p.name || "Player").join(", ");
+        step.classList.add("mp-partner-locator-dot");
+        step.setAttribute("data-partner-av", avBadge);
+        step.title += ` | ${namesList} on Q${i + 1}`;
+      }
+    }
+
     track.appendChild(step);
   }
+  updateMultiplayerHud();
 }
 
 function renderActiveQuestion() {
@@ -2239,9 +2553,31 @@ function renderActiveQuestion() {
           <span class="option-text-body">${escapeHtml(optText)}</span>
         `;
 
+        if (mpState.active && mpState.participants) {
+          const pickers = Object.values(mpState.participants).filter(
+            (p) =>
+              p.answeredMap &&
+              String(p.answeredMap[currentQuestionIdx] || "").toLowerCase() === optLetter
+          );
+          if (pickers.length > 0) {
+            const badgeWrap = document.createElement("span");
+            badgeWrap.className = "mp-opt-pickers-wrap";
+            pickers.forEach((p) => {
+              const badge = document.createElement("span");
+              badge.className = "mp-partner-opt-badge";
+              badge.innerText = `${p.avatar || "🦊"} ${p.name || "Player"}`;
+              badgeWrap.appendChild(badge);
+            });
+            optionRow.appendChild(badgeWrap);
+          }
+        }
+
         optionRow.onclick = () => {
           userAnswers[currentQuestionIdx] = optLetter;
           renderActiveQuestion();
+          if (mpState.active) {
+            broadcastMultiplayerProgress();
+          }
         };
 
         container.appendChild(optionRow);
@@ -2293,6 +2629,8 @@ function changeQuestion(step) {
     if (currentQuizMode === "speed") {
       // Pressing Next or Previous overrides pause state and restarts card timer
       startSpeedCardCycle(true);
+    } else if (mpState.active) {
+      broadcastMultiplayerProgress(mpState.syncLocked);
     }
   }
 }
@@ -2356,6 +2694,22 @@ function buildMatrixGrid() {
     if (idx === currentQuestionIdx) node.classList.add("current");
     if (userAnswers[idx] !== undefined) node.classList.add("answered");
     if (flaggedQuestions && flaggedQuestions.has(idx)) node.classList.add("flagged");
+    if (mpState.active && mpState.participants) {
+      const playersHere = Object.values(mpState.participants).filter(
+        (p) => Number(p.currentIdx) === idx
+      );
+      if (playersHere.length > 0) {
+        node.classList.add("has-partner");
+        const tag = document.createElement("span");
+        tag.className = "mp-matrix-partner-tag";
+        tag.innerText =
+          playersHere.length <= 2
+            ? playersHere.map((p) => p.avatar || "🦊").join("")
+            : `${playersHere[0].avatar || "🦊"}+${playersHere.length - 1}`;
+        tag.title = playersHere.map((p) => p.name || "Player").join(", ");
+        node.appendChild(tag);
+      }
+    }
 
     node.onclick = () => {
       currentQuestionIdx = idx;
@@ -2364,6 +2718,8 @@ function buildMatrixGrid() {
       if (currentQuizMode === "speed") {
         // Matrix number jump also overrides pause state and starts fresh timer
         startSpeedCardCycle(true);
+      } else if (mpState.active) {
+        broadcastMultiplayerProgress(mpState.syncLocked);
       }
     };
 
@@ -2425,7 +2781,9 @@ async function submitQuizAttempt() {
   const reviewItems = [];
   const flaggedArray = Array.from(flaggedQuestions).map((n) => Number(n));
   const isBoardExam = !!activeQuizInstance.isBoardExam;
-  const mistakeBank = isBoardExam ? null : getMistakeBank();
+  const isMultiplayer = !!mpState.active;
+  const skipMistakeBank = isBoardExam || isMultiplayer;
+  const mistakeBank = skipMistakeBank ? null : getMistakeBank();
 
   activeQuizInstance.questions.forEach((q, idx) => {
     const userChoice = userAnswers[idx];
@@ -2434,10 +2792,10 @@ async function submitQuizAttempt() {
 
     if (isCorrect) {
       score++;
-      if (!isBoardExam && activeQuizInstance.isWeakSpots && q.bankKey && mistakeBank[q.bankKey]) {
+      if (!skipMistakeBank && activeQuizInstance.isWeakSpots && q.bankKey && mistakeBank[q.bankKey]) {
         mistakeBank[q.bankKey].is_mastered = true;
       }
-    } else if (!isBoardExam) {
+    } else if (!skipMistakeBank) {
       recordQuestionMistake(q, activeQuizInstance.id);
     }
 
@@ -2450,7 +2808,7 @@ async function submitQuizAttempt() {
     });
   });
 
-  if (!isBoardExam && mistakeBank) {
+  if (!skipMistakeBank && mistakeBank) {
     saveMistakeBank(mistakeBank);
     renderWeakSpotsBanner();
   }
@@ -2477,6 +2835,24 @@ async function submitQuizAttempt() {
     userAnswers: userAnswers,
   };
 
+  if (isMultiplayer) {
+    record.mode = "multiplayer";
+    record.mpRoomCode = mpState.roomCode;
+    const allOthers = Object.values(mpState.participants || {}).map((p) => ({
+      clientId: p.clientId,
+      name: p.name,
+      avatar: p.avatar,
+      score: p.score,
+      total: p.total,
+      percentage: p.percentage,
+      submitted: !!p.submitted,
+    }));
+    record.mpParticipants = allOthers;
+    record.mpPartner = allOthers.length > 0 ? allOthers[0] : null;
+    mpState.selfSubmitted = true;
+    mpState.selfRecordId = record.id;
+  }
+
   try {
     const localRecords = JSON.parse(localStorage.getItem("quiz_records") || "[]");
     localRecords.unshift(record);
@@ -2484,6 +2860,14 @@ async function submitQuizAttempt() {
     currentRecordsCache = localRecords;
   } catch (err) {
     console.error("Local storage save error:", err);
+  }
+
+  if (isMultiplayer) {
+    updateHeadToHeadSummaryUI(score, total, pct);
+    broadcastMultiplayerSubmission(score, total, pct, userAnswers);
+  } else {
+    const h2hPanel = document.getElementById("mp-head-to-head-panel");
+    if (h2hPanel) h2hPanel.style.display = "none";
   }
 
   currentSummaryReviewItems = reviewItems;
@@ -5431,4 +5815,1110 @@ function renderBoardExamHistoryTable() {
       `;
     })
     .join("");
+}
+
+
+/* --------------------------------------------------------------------------
+   19. REAL-TIME MULTI-PLAYER ROOMS (3+ CONCURRENT PLAYERS VIA SUPABASE REALTIME)
+   -------------------------------------------------------------------------- */
+const MP_HANDSHAKE_TIMEOUT_MS = 15000; // 15s incomplete handshake timeout
+const MP_RETRY_INTERVAL_MS = 2500;
+const MP_MAX_SESSION_MS = 2 * 60 * 60 * 1000; // 2 hours hard limit
+
+let mpSessionEpoch = 0;
+let mpHandshakeTimeoutId = null;
+let mpRetryIntervalId = null;
+let mpTwoHourTimeoutId = null;
+let mpSessionGuardIntervalId = null;
+let lastMpReactionSentAt = 0;
+const mpChannelRegistry = new Set();
+
+function injectMultiPlayerStyles() {
+  if (document.getElementById("quizhub-multiplayer-3plus-styles")) return;
+  const styleEl = document.createElement("style");
+  styleEl.id = "quizhub-multiplayer-3plus-styles";
+  styleEl.textContent = `
+    .mp-opt-pickers-wrap {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .mp-players-roster-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex: 1;
+    }
+    .mp-leaderboard-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mp-lb-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #ffffff;
+      border: 1.5px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 10px 14px;
+    }
+    .mp-lb-row.is-self {
+      border-color: var(--primary);
+      background: var(--accent-mint);
+    }
+    .mp-lb-row.is-leader {
+      border-color: #f59e0b;
+      background: #fffbeb;
+    }
+    .mp-lb-rank {
+      font-size: 0.82rem;
+      font-weight: 900;
+      min-width: 28px;
+      color: var(--text-muted);
+    }
+    .mp-lb-player {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.92rem;
+      font-weight: 700;
+      color: var(--text-header);
+      flex: 1;
+      min-width: 0;
+    }
+    .mp-lb-score-box {
+      text-align: right;
+      flex-shrink: 0;
+    }
+    .mp-lb-score-main {
+      font-size: 0.96rem;
+      font-weight: 900;
+      color: var(--text-header);
+    }
+    .mp-lb-score-sub {
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+  `;
+  document.head.appendChild(styleEl);
+}
+
+function clearAllMultiplayerTimers() {
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  if (mpRetryIntervalId) {
+    clearInterval(mpRetryIntervalId);
+    mpRetryIntervalId = null;
+  }
+  if (mpTwoHourTimeoutId) {
+    clearTimeout(mpTwoHourTimeoutId);
+    mpTwoHourTimeoutId = null;
+  }
+  if (mpSessionGuardIntervalId) {
+    clearInterval(mpSessionGuardIntervalId);
+    mpSessionGuardIntervalId = null;
+  }
+}
+
+function setMpStatusBadge(mode, text) {
+  const badge = document.getElementById("mp-lobby-status-badge");
+  if (!badge) return;
+  badge.className = "mp-conn-pill";
+  if (mode === "loading") badge.classList.add("is-loading");
+  else if (mode === "live") badge.classList.add("is-live");
+  else if (mode === "error") badge.classList.add("is-error");
+  badge.innerText = text;
+}
+
+function loadMpProfile() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("quizhub_mp_profile") || "null");
+    if (saved && saved.name) {
+      mpState.profile = {
+        name: String(saved.name).slice(0, 24),
+        avatar: saved.avatar || "🦁",
+      };
+    } else {
+      const defaultName = currentUser?.email ? currentUser.email.split("@")[0] : "Player";
+      mpState.profile = { name: defaultName, avatar: "🦁" };
+    }
+  } catch {
+    mpState.profile = { name: "Player", avatar: "🦁" };
+  }
+}
+
+function saveMpProfileFromUI() {
+  const nameInput = document.getElementById("mp-nickname-input");
+  const activeBtn = document.querySelector("#mp-avatar-picker .mp-avatar-btn.active");
+  const name = (nameInput?.value || "").trim() || "Player";
+  const avatar = activeBtn?.dataset.av || mpState.profile.avatar || "🦁";
+  mpState.profile = { name, avatar };
+  localStorage.setItem("quizhub_mp_profile", JSON.stringify(mpState.profile));
+  if (mpState.active) {
+    broadcastMultiplayerProgress(false);
+    updateMultiplayerHud();
+  }
+}
+
+function selectMpAvatar(emoji) {
+  mpState.profile.avatar = emoji;
+  document.querySelectorAll("#mp-avatar-picker .mp-avatar-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.av === emoji);
+  });
+  saveMpProfileFromUI();
+}
+
+function initMultiplayerLobby() {
+  loadMpProfile();
+  renderMultiplayerLobby();
+
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const roomParam = (params.get("room") || "").trim().toUpperCase();
+    if (roomParam) {
+      const joinInput = document.getElementById("mp-join-code-input");
+      if (joinInput) joinInput.value = roomParam;
+      switchView("multiplayer");
+    }
+  } catch {
+    // Ignore URL query errors
+  }
+}
+
+function renderMultiplayerLobby() {
+  loadMpProfile();
+  const nameInput = document.getElementById("mp-nickname-input");
+  if (nameInput) nameInput.value = mpState.profile.name;
+
+  document.querySelectorAll("#mp-avatar-picker .mp-avatar-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.av === mpState.profile.avatar);
+  });
+
+  const selectEl = document.getElementById("mp-host-deck-select");
+  if (!selectEl) return;
+
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
+    (d) =>
+      d.isActive !== false &&
+      d.deckMode !== "speed" &&
+      Array.isArray(d.questions) &&
+      d.questions.length > 0
+  );
+
+  const totalPool = stored.reduce((acc, d) => acc + d.questions.length, 0);
+  const subjects = Array.from(new Set(stored.map((d) => d.subject || "General")));
+
+  let optionsHtml = "";
+  if (totalPool > 0) {
+    optionsHtml += `<option value="__COMP_BOARD__">🎓 Comprehensive Board Exam Pool (${totalPool} items)</option>`;
+    subjects.forEach((subj) => {
+      const subPool = stored
+        .filter((d) => (d.subject || "General") === subj)
+        .reduce((a, b) => a + b.questions.length, 0);
+      optionsHtml += `<option value="__SUBJ_BOARD__:${encodeURIComponent(subj)}">📁 ${escapeHtml(subj)} — Board Pool (${subPool} items)</option>`;
+    });
+  }
+
+  stored.forEach((d) => {
+    optionsHtml += `<option value="${escapeHtml(d.id)}">📚 ${escapeHtml(d.title)} (${d.questions.length} Qs)</option>`;
+  });
+
+  if (!optionsHtml) {
+    optionsHtml = `<option value="">No standard decks available</option>`;
+  }
+
+  selectEl.innerHTML = optionsHtml;
+  onMpHostDeckChange();
+}
+
+function getSelectedMpHostPool() {
+  const val = document.getElementById("mp-host-deck-select")?.value || "";
+  const stored = JSON.parse(localStorage.getItem("quizzes") || "[]").filter(
+    (d) =>
+      d.isActive !== false &&
+      d.deckMode !== "speed" &&
+      Array.isArray(d.questions) &&
+      d.questions.length > 0
+  );
+
+  if (!val) return null;
+
+  if (val === "__COMP_BOARD__") {
+    const pool = stored.reduce((a, b) => a + b.questions.length, 0);
+    return {
+      id: "mp_comp_board",
+      title: "Multiplayer: Comprehensive Exam",
+      subject: "All Subjects",
+      isBoardExam: true,
+      boardExamScope: "comprehensive",
+      sourceDecks: stored,
+      questions: stored.flatMap((d) => d.questions),
+      totalAvailable: pool,
+    };
+  }
+
+  if (val.startsWith("__SUBJ_BOARD__:")) {
+    const subj = decodeURIComponent(val.replace("__SUBJ_BOARD__:", ""));
+    const subDecks = stored.filter((d) => (d.subject || "General") === subj);
+    const pool = subDecks.reduce((a, b) => a + b.questions.length, 0);
+    return {
+      id: "mp_subj_board_" + subj.toLowerCase().replace(/\s+/g, "_"),
+      title: `Multiplayer: ${subj} Exam`,
+      subject: subj,
+      isBoardExam: true,
+      boardExamScope: "subject",
+      sourceDecks: subDecks,
+      questions: subDecks.flatMap((d) => d.questions),
+      totalAvailable: pool,
+    };
+  }
+
+  const deck = stored.find((d) => d.id === val);
+  if (!deck) return null;
+  return {
+    ...deck,
+    totalAvailable: deck.questions.length,
+  };
+}
+
+function onMpHostDeckChange() {
+  const pool = getSelectedMpHostPool();
+  const countInput = document.getElementById("mp-host-count-input");
+  const hintEl = document.getElementById("mp-host-max-hint");
+  if (!countInput) return;
+
+  const maxAvail = pool ? Math.max(1, pool.totalAvailable) : 1;
+  countInput.max = maxAvail;
+  const defVal = Math.min(maxAvail, 20);
+  countInput.value = defVal;
+  if (hintEl) hintEl.innerText = `(max ${maxAvail})`;
+}
+
+function generateMpRoomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "QH-";
+  for (let i = 0; i < 4; i++) {
+    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return code;
+}
+
+async function teardownPreviousMpConnection(epochAtStart) {
+  clearAllMultiplayerTimers();
+  const oldChannel = mpState.channel;
+  mpState.channel = null;
+  if (oldChannel && epochAtStart === mpSessionEpoch) {
+    mpChannelRegistry.delete(oldChannel);
+    try {
+      await sb.removeChannel(oldChannel);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+function armTwoHourSessionLimit(epoch) {
+  const startedAt = Date.now();
+  mpState.sessionStartedAt = startedAt;
+
+  mpTwoHourTimeoutId = setTimeout(() => {
+    if (epoch === mpSessionEpoch && mpState.active) {
+      detachMultiplayerOnly("Session ended after 2-hour limit.");
+    }
+  }, MP_MAX_SESSION_MS);
+
+  mpSessionGuardIntervalId = setInterval(() => {
+    if (epoch !== mpSessionEpoch || !mpState.active) {
+      clearAllMultiplayerTimers();
+      return;
+    }
+    if (Date.now() - startedAt >= MP_MAX_SESSION_MS) {
+      detachMultiplayerOnly("Session ended after 2-hour limit.");
+    }
+  }, 30000);
+}
+
+function armIncompleteHandshakeGuard(epoch, code, onExpire) {
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  mpHandshakeTimeoutId = setTimeout(async () => {
+    if (epoch !== mpSessionEpoch) return;
+    await teardownPreviousMpConnection(epoch);
+    mpState.active = false;
+    mpState.role = null;
+    mpState.roomCode = "";
+    activateMultiplayerRunnerUI(false);
+    setMpStatusBadge("error", "● Handshake Timed Out");
+    showStatus(
+      "mp-lobby-status-msg",
+      `Handshake for room ${code} did not complete within ${Math.round(MP_HANDSHAKE_TIMEOUT_MS / 1000)}s and was terminated.`,
+      "error"
+    );
+    if (typeof onExpire === "function") onExpire();
+  }, MP_HANDSHAKE_TIMEOUT_MS);
+}
+
+function completeHandshakeState(epoch, code) {
+  if (epoch !== mpSessionEpoch) return;
+  if (mpHandshakeTimeoutId) {
+    clearTimeout(mpHandshakeTimeoutId);
+    mpHandshakeTimeoutId = null;
+  }
+  if (mpRetryIntervalId) {
+    clearInterval(mpRetryIntervalId);
+    mpRetryIntervalId = null;
+  }
+  const count = 1 + Object.keys(mpState.participants || {}).length;
+  setMpStatusBadge("live", `● Live (${code} • ${count}p)`);
+  showStatus("mp-lobby-status-msg", `Connected and synced to room ${code} (${count} player${count > 1 ? "s" : ""}).`, "success");
+}
+
+function upsertRemoteParticipant(clientId, data) {
+  if (!clientId || clientId === mpState.clientId) return;
+  const prev = mpState.participants[clientId] || {};
+  mpState.participants[clientId] = {
+    ...prev,
+    clientId,
+    name: data.name || prev.name || "Player",
+    avatar: data.avatar || prev.avatar || "🦊",
+    role: data.role || prev.role || "joiner",
+    currentIdx: data.currentIdx !== undefined ? Number(data.currentIdx) : (prev.currentIdx ?? 0),
+    answeredMap: data.answeredMap !== undefined ? data.answeredMap : (prev.answeredMap || {}),
+    submitted: data.submitted !== undefined ? !!data.submitted : !!prev.submitted,
+    score: data.score !== undefined ? Number(data.score) : prev.score,
+    total: data.total !== undefined ? Number(data.total) : prev.total,
+    percentage: data.percentage !== undefined ? Number(data.percentage) : prev.percentage,
+    lastSeenAt: Date.now(),
+  };
+}
+
+async function createAndHostMultiplayerRoom() {
+  saveMpProfileFromUI();
+  const pool = getSelectedMpHostPool();
+  if (!pool || pool.totalAvailable === 0) {
+    showStatus("mp-lobby-status-msg", "Please add a standard quiz deck first.", "error");
+    return;
+  }
+
+  const countInput = document.getElementById("mp-host-count-input");
+  let count = parseInt(countInput?.value || "10", 10);
+  if (isNaN(count) || count < 1) count = 1;
+  count = Math.min(count, pool.totalAvailable);
+
+  const shuffle = document.getElementById("mp-host-shuffle-select")?.value === "1";
+  let chosenQuestions = [];
+
+  if (pool.isBoardExam && Array.isArray(pool.sourceDecks)) {
+    const pools = pool.sourceDecks.map((d) => ({
+      items: shuffleArray(d.questions).map((q) => ({
+        ...q,
+        sourceDeckId: d.id,
+        sourceDeckTitle: d.title,
+        sourceSubject: d.subject || "General",
+      })),
+      picked: [],
+    }));
+    let rem = count;
+    while (rem > 0) {
+      const elig = pools.filter((p) => p.items.length > 0);
+      if (elig.length === 0) break;
+      const share = Math.floor(rem / elig.length);
+      let extra = rem % elig.length;
+      for (const b of elig) {
+        if (rem <= 0) break;
+        const qCount = share + (extra > 0 ? 1 : 0);
+        if (extra > 0) extra--;
+        const take = Math.min(qCount, b.items.length);
+        if (take > 0) {
+          b.picked.push(...b.items.splice(0, take));
+          rem -= take;
+        }
+      }
+    }
+    chosenQuestions = pools.flatMap((p) => p.picked);
+    if (shuffle) chosenQuestions = shuffleArray(chosenQuestions);
+  } else {
+    chosenQuestions = pool.questions.slice(0, count);
+    if (shuffle) chosenQuestions = shuffleArray(chosenQuestions);
+  }
+
+  const quizInstance = {
+    id: pool.id,
+    title: pool.title,
+    subject: pool.subject || "General",
+    colorAccent: getSubjectColor(pool.subject || "General"),
+    totalQuestions: chosenQuestions.length,
+    questions: chosenQuestions,
+    isBoardExam: !!pool.isBoardExam,
+    boardExamScope: pool.boardExamScope || null,
+  };
+
+  const code = generateMpRoomCode();
+  const roomBox = document.getElementById("mp-host-room-box");
+  const codeDisp = document.getElementById("mp-active-code-display");
+  if (roomBox) roomBox.style.display = "flex";
+  if (codeDisp) codeDisp.innerText = code;
+
+  switchView("take");
+  startQuizSession(quizInstance, "device");
+  await connectMultiplayerChannel(code, "host", quizInstance);
+}
+
+async function joinMultiplayerRoom() {
+  saveMpProfileFromUI();
+  const codeRaw = (document.getElementById("mp-join-code-input")?.value || "").trim().toUpperCase();
+  if (!codeRaw) {
+    showStatus("mp-lobby-status-msg", "Please enter a valid Room Code.", "error");
+    return;
+  }
+
+  showStatus("mp-lobby-status-msg", `Connecting to room ${codeRaw}...`, "success");
+  await connectMultiplayerChannel(codeRaw, "joiner", null);
+}
+
+async function connectMultiplayerChannel(code, role, hostedQuiz = null) {
+  const epoch = ++mpSessionEpoch;
+  await teardownPreviousMpConnection(epoch);
+  if (epoch !== mpSessionEpoch) return;
+
+  mpState.active = true;
+  mpState.role = role;
+  mpState.roomCode = code;
+  mpState.syncLocked = false; // Free pace by default
+  mpState.participants = {};
+  mpState.selfSubmitted = false;
+  mpState.selfRecordId = null;
+
+  setMpStatusBadge("loading", `⏳ Loading (${code})...`);
+  armTwoHourSessionLimit(epoch);
+  armIncompleteHandshakeGuard(epoch, code);
+
+  const ch = sb.channel(`quizhub-mp-${code}`, {
+    config: { broadcast: { self: false } },
+  });
+  mpChannelRegistry.add(ch);
+
+  const buildRoomBundlePayload = (requestId = null) => ({
+    epoch,
+    requestId,
+    handshakeComplete: true,
+    quiz: activeQuizInstance,
+    syncLocked: mpState.syncLocked,
+    hostProfile: {
+      clientId: mpState.clientId,
+      name: mpState.profile.name,
+      avatar: mpState.profile.avatar,
+      role: "host",
+      currentIdx: currentQuestionIdx,
+      answeredMap: userAnswers,
+      submitted: mpState.selfSubmitted,
+    },
+    roster: Object.values(mpState.participants || {}),
+  });
+
+  ch.on("broadcast", { event: "sync_request" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active) return;
+    if (payload?.clientId && payload.clientId !== mpState.clientId) {
+      upsertRemoteParticipant(payload.clientId, {
+        name: payload.name,
+        avatar: payload.avatar,
+        role: "joiner",
+        currentIdx: 0,
+        answeredMap: {},
+        submitted: false,
+      });
+      updateMultiplayerHud();
+      if (activeQuizInstance && document.getElementById("quiz-active-runner")?.style.display !== "none") {
+        renderSegmentedProgressBar();
+      }
+    }
+    if (mpState.role === "host" && activeQuizInstance) {
+      ch.send({
+        type: "broadcast",
+        event: "room_bundle",
+        payload: buildRoomBundlePayload(payload?.requestId || null),
+      });
+    }
+  });
+
+  ch.on("broadcast", { event: "room_bundle" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !payload || !payload.quiz) return;
+    mpState.syncLocked = !!payload.syncLocked;
+
+    if (payload.hostProfile) {
+      const hCid = payload.hostProfile.clientId || "host_client";
+      upsertRemoteParticipant(hCid, {
+        ...payload.hostProfile,
+        role: "host",
+      });
+    }
+
+    if (Array.isArray(payload.roster)) {
+      payload.roster.forEach((p) => {
+        if (p && p.clientId && p.clientId !== mpState.clientId) {
+          upsertRemoteParticipant(p.clientId, p);
+        }
+      });
+    }
+
+    completeHandshakeState(epoch, code);
+
+    if (!activeQuizInstance || activeQuizInstance.id !== payload.quiz.id) {
+      switchView("take");
+      startQuizSession(payload.quiz, "device");
+      activateMultiplayerRunnerUI(true);
+    } else {
+      activateMultiplayerRunnerUI(true);
+      renderActiveQuestion();
+      updateMultiplayerHud();
+    }
+
+    // Announce presence & initial progress to all peers in the 3+ player room
+    broadcastMultiplayerProgress(false);
+  });
+
+  ch.on("broadcast", { event: "player_progress" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload) return;
+    const cid = payload.clientId || "legacy_partner";
+    if (cid === mpState.clientId) return;
+
+    upsertRemoteParticipant(cid, {
+      name: payload.name,
+      avatar: payload.avatar,
+      role: payload.role,
+      currentIdx: payload.currentIdx,
+      answeredMap: payload.answeredMap,
+      submitted: payload.submitted,
+    });
+
+    if (typeof payload.syncLocked === "boolean") {
+      mpState.syncLocked = payload.syncLocked;
+      updateMpSyncLockButtonUI();
+    }
+
+    if (payload.forceJump && typeof payload.currentIdx === "number" && activeQuizInstance) {
+      const clamped = Math.max(0, Math.min(payload.currentIdx, activeQuizInstance.questions.length - 1));
+      if (clamped !== currentQuestionIdx) {
+        currentQuestionIdx = clamped;
+      }
+    }
+
+    if (activeQuizInstance && document.getElementById("quiz-active-runner")?.style.display !== "none") {
+      renderActiveQuestion();
+    }
+    updateMultiplayerHud();
+    if (mpState.selfSubmitted) {
+      refreshLiveStandingsFromDOM();
+    }
+  });
+
+  ch.on("broadcast", { event: "player_submitted" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload) return;
+    const cid = payload.clientId || "legacy_partner";
+    if (cid === mpState.clientId) return;
+
+    upsertRemoteParticipant(cid, {
+      name: payload.name,
+      avatar: payload.avatar,
+      currentIdx: payload.currentIdx,
+      answeredMap: payload.answeredMap,
+      submitted: true,
+      score: Number(payload.score) || 0,
+      total: Number(payload.total) || (activeQuizInstance ? activeQuizInstance.questions.length : 0),
+      percentage: Number(payload.percentage) || 0,
+    });
+
+    if (mpState.selfSubmitted && mpState.selfRecordId) {
+      try {
+        const recs = JSON.parse(localStorage.getItem("quiz_records") || "[]");
+        const rIdx = recs.findIndex((r) => r.id === mpState.selfRecordId);
+        if (rIdx !== -1) {
+          const allOthers = Object.values(mpState.participants || {}).map((p) => ({
+            clientId: p.clientId,
+            name: p.name,
+            avatar: p.avatar,
+            score: p.score,
+            total: p.total,
+            percentage: p.percentage,
+            submitted: !!p.submitted,
+          }));
+          recs[rIdx].mpParticipants = allOthers;
+          recs[rIdx].mpPartner = allOthers[0] || null;
+          localStorage.setItem("quiz_records", JSON.stringify(recs));
+          currentRecordsCache = recs;
+          renderFilteredRecordsRows();
+        }
+      } catch {
+        // Ignore storage error
+      }
+    }
+
+    if (mpState.selfSubmitted) {
+      refreshLiveStandingsFromDOM();
+    }
+
+    updateMultiplayerHud();
+  });
+
+  ch.on("broadcast", { event: "player_left" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload?.clientId) return;
+    delete mpState.participants[payload.clientId];
+    if (activeQuizInstance && document.getElementById("quiz-active-runner")?.style.display !== "none") {
+      renderActiveQuestion();
+    }
+    updateMultiplayerHud();
+    if (mpState.selfSubmitted) {
+      refreshLiveStandingsFromDOM();
+    }
+  });
+
+  ch.on("broadcast", { event: "player_reaction" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch || !mpState.active || !payload || !payload.emoji) return;
+    if (payload.clientId === mpState.clientId) return;
+    showFloatingReactionPopup(
+      payload.avatar || "🦊",
+      payload.name || "Player",
+      payload.emoji,
+      payload.questionIdx
+    );
+  });
+
+  ch.on("broadcast", { event: "room_terminated" }, ({ payload }) => {
+    if (epoch !== mpSessionEpoch) return;
+    detachMultiplayerOnly(payload?.reason || "Multiplayer session terminated.");
+  });
+
+  await ch.subscribe((status) => {
+    if (epoch !== mpSessionEpoch) return;
+    if (status === "SUBSCRIBED") {
+      if (role === "host" && hostedQuiz) {
+        activateMultiplayerRunnerUI(true);
+        completeHandshakeState(epoch, code);
+        ch.send({
+          type: "broadcast",
+          event: "room_bundle",
+          payload: buildRoomBundlePayload(null),
+        });
+        broadcastMultiplayerProgress(false);
+      } else if (role === "joiner") {
+        const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const sendSyncPing = () => {
+          if (epoch !== mpSessionEpoch || !mpState.active) return;
+          ch.send({
+            type: "broadcast",
+            event: "sync_request",
+            payload: {
+              epoch,
+              requestId: reqId,
+              clientId: mpState.clientId,
+              name: mpState.profile.name,
+              avatar: mpState.profile.avatar,
+            },
+          });
+        };
+        sendSyncPing();
+        mpRetryIntervalId = setInterval(sendSyncPing, MP_RETRY_INTERVAL_MS);
+      }
+    } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+      setMpStatusBadge("error", "● Disconnected");
+    }
+  });
+
+  mpState.channel = ch;
+}
+
+function refreshLiveStandingsFromDOM() {
+  const selfScoreText = document.getElementById("result-score-display")?.innerText || "0 / 0 (0%)";
+  const m = selfScoreText.match(/(\d+)\s*\/\s*(\d+)\s*\((\d+)%\)/);
+  const sNum = m ? parseInt(m[1], 10) : 0;
+  const tNum = m ? parseInt(m[2], 10) : (activeQuizInstance ? activeQuizInstance.questions.length : 0);
+  const pNum = m ? parseInt(m[3], 10) : 0;
+  updateHeadToHeadSummaryUI(sNum, tNum, pNum);
+}
+
+function activateMultiplayerRunnerUI(enabled) {
+  const hud = document.getElementById("mp-runner-hud");
+  const rxBar = document.getElementById("mp-reaction-bar");
+  const syncBtn = document.getElementById("btn-mp-sync-lock");
+  if (hud) hud.style.display = enabled ? "flex" : "none";
+  if (rxBar) rxBar.style.display = enabled ? "flex" : "none";
+  if (syncBtn) syncBtn.style.display = enabled ? "inline-flex" : "none";
+  updateMpSyncLockButtonUI();
+  updateMultiplayerHud();
+}
+
+function updateMpSyncLockButtonUI() {
+  const btn = document.getElementById("btn-mp-sync-lock");
+  if (!btn) return;
+  btn.classList.toggle("is-synced", !!mpState.syncLocked);
+  btn.innerText = mpState.syncLocked ? "🔒 Synced" : "🔓 Free Pace";
+}
+
+function toggleMultiplayerSyncLock() {
+  if (!mpState.active) return;
+  mpState.syncLocked = !mpState.syncLocked;
+  updateMpSyncLockButtonUI();
+  broadcastMultiplayerProgress(mpState.syncLocked);
+}
+
+function broadcastMultiplayerProgress(forceJump = false) {
+  if (!mpState.active || !mpState.channel) return;
+  mpState.channel.send({
+    type: "broadcast",
+    event: "player_progress",
+    payload: {
+      epoch: mpSessionEpoch,
+      clientId: mpState.clientId,
+      role: mpState.role,
+      name: mpState.profile.name,
+      avatar: mpState.profile.avatar,
+      currentIdx: currentQuestionIdx,
+      answeredMap: userAnswers,
+      syncLocked: mpState.syncLocked,
+      forceJump: !!forceJump,
+      submitted: mpState.selfSubmitted,
+    },
+  });
+}
+
+function broadcastMultiplayerSubmission(score, total, percentage, answersObj) {
+  if (!mpState.active || !mpState.channel) return;
+  mpState.channel.send({
+    type: "broadcast",
+    event: "player_submitted",
+    payload: {
+      epoch: mpSessionEpoch,
+      clientId: mpState.clientId,
+      role: mpState.role,
+      name: mpState.profile.name,
+      avatar: mpState.profile.avatar,
+      currentIdx: currentQuestionIdx,
+      answeredMap: answersObj || userAnswers,
+      submitted: true,
+      score,
+      total,
+      percentage,
+    },
+  });
+}
+
+function sendMultiplayerReaction(emoji) {
+  if (!mpState.active || !mpState.channel || !emoji) return;
+  const now = Date.now();
+  if (now - lastMpReactionSentAt < 650) return;
+  lastMpReactionSentAt = now;
+
+  const payload = {
+    epoch: mpSessionEpoch,
+    clientId: mpState.clientId,
+    name: mpState.profile.name || "You",
+    avatar: mpState.profile.avatar || "🦁",
+    emoji,
+    questionIdx: currentQuestionIdx,
+  };
+
+  showFloatingReactionPopup(payload.avatar, payload.name, payload.emoji, payload.questionIdx);
+  mpState.channel.send({
+    type: "broadcast",
+    event: "player_reaction",
+    payload,
+  });
+}
+
+function showFloatingReactionPopup(avatar, name, emoji, qIdx = null) {
+  const host = document.getElementById("mp-floating-popups");
+  if (!host) return;
+
+  const toast = document.createElement("div");
+  toast.className = "mp-reaction-toast";
+  const qLabel = typeof qIdx === "number" ? ` · Q${qIdx + 1}` : "";
+  toast.innerHTML = `
+    <span>${escapeHtml(avatar)} <strong>${escapeHtml(name)}</strong></span>
+    <span class="mp-toast-emoji">${escapeHtml(emoji)}</span>
+    <span class="mp-toast-meta">${escapeHtml(qLabel)}</span>
+  `;
+
+  host.appendChild(toast);
+  setTimeout(() => toast.remove(), 2150);
+}
+
+function updateMultiplayerHud() {
+  if (!mpState.active) return;
+  const total = activeQuizInstance?.questions?.length || 0;
+  const others = Object.values(mpState.participants || {});
+  const totalPlayers = 1 + others.length;
+
+  const selfAv = document.getElementById("mp-self-avatar");
+  const selfNm = document.getElementById("mp-self-name");
+  const selfPos = document.getElementById("mp-self-pos");
+  const codeEl = document.getElementById("mp-hud-room-code");
+
+  if (selfAv) selfAv.innerText = mpState.profile.avatar || "🦁";
+  if (selfNm) selfNm.innerText = `${mpState.profile.name || "You"} (You)`;
+  if (selfPos) {
+    selfPos.innerText = mpState.selfSubmitted
+      ? "Done ✓"
+      : `Q${currentQuestionIdx + 1}${total ? "/" + total : ""}`;
+  }
+  if (codeEl) {
+    codeEl.innerText = `ROOM: ${mpState.roomCode} • ${totalPlayers}P`;
+  }
+
+  // Update lobby badge count if live
+  if (mpHandshakeTimeoutId === null) {
+    setMpStatusBadge("live", `● Live (${mpState.roomCode} • ${totalPlayers}p)`);
+  }
+
+  const hud = document.getElementById("mp-runner-hud");
+  if (!hud) return;
+
+  // Remove any previously rendered extra player chips
+  hud.querySelectorAll(".mp-extra-player-chip").forEach((el) => el.remove());
+
+  const pAv = document.getElementById("mp-partner-avatar");
+  const pNm = document.getElementById("mp-partner-name");
+  const pPos = document.getElementById("mp-partner-pos");
+
+  if (others.length === 0) {
+    if (pAv) pAv.innerText = "⏳";
+    if (pNm) pNm.innerText = "Waiting for players...";
+    if (pPos) pPos.innerText = "--";
+  } else {
+    const first = others[0];
+    if (pAv) pAv.innerText = first.avatar || "🦊";
+    if (pNm) pNm.innerText = first.name || "Player 2";
+    if (pPos) {
+      if (first.submitted) {
+        pPos.innerText = `Done (${first.percentage ?? 0}%)`;
+      } else {
+        const pIdx = Number(first.currentIdx) || 0;
+        pPos.innerText = `Q${pIdx + 1}${total ? "/" + total : ""}`;
+      }
+    }
+
+    // Append chips for 3rd, 4th, Nth players right inside the HUD
+    others.slice(1).forEach((pl) => {
+      const chip = document.createElement("div");
+      chip.className = "mp-player-chip is-partner mp-extra-player-chip";
+      const posLabel = pl.submitted
+        ? `Done (${pl.percentage ?? 0}%)`
+        : `Q${(Number(pl.currentIdx) || 0) + 1}${total ? "/" + total : ""}`;
+      chip.innerHTML = `
+        <span class="mp-avatar">${escapeHtml(pl.avatar || "🐼")}</span>
+        <span class="mp-name">${escapeHtml(pl.name || "Player")}</span>
+        <span class="mp-pos-tag">${escapeHtml(posLabel)}</span>
+      `;
+      hud.appendChild(chip);
+    });
+  }
+}
+
+function updateHeadToHeadSummaryUI(selfScore, selfTotal, selfPct) {
+  const panel = document.getElementById("mp-head-to-head-panel");
+  if (!panel) return;
+  panel.style.display = "block";
+
+  const roster = [
+    {
+      clientId: mpState.clientId,
+      name: `${mpState.profile.name || "You"} (You)`,
+      avatar: mpState.profile.avatar || "🦁",
+      submitted: true,
+      score: selfScore,
+      total: selfTotal,
+      percentage: selfPct,
+      currentIdx: currentQuestionIdx,
+      isSelf: true,
+    },
+    ...Object.values(mpState.participants || {}).map((p) => ({
+      clientId: p.clientId,
+      name: p.name || "Player",
+      avatar: p.avatar || "🦊",
+      submitted: !!p.submitted,
+      score: Number(p.score) || 0,
+      total: Number(p.total) || selfTotal,
+      percentage: Number(p.percentage) || 0,
+      currentIdx: Number(p.currentIdx) || 0,
+      isSelf: false,
+    })),
+  ];
+
+  // Sort: submitted players first by percentage desc, then in-progress players by currentIdx desc
+  roster.sort((a, b) => {
+    if (a.submitted !== b.submitted) return a.submitted ? -1 : 1;
+    if (a.submitted && b.submitted) {
+      if (b.percentage !== a.percentage) return b.percentage - a.percentage;
+      return b.score - a.score;
+    }
+    return b.currentIdx - a.currentIdx;
+  });
+
+  const pendingCount = roster.filter((r) => !r.submitted).length;
+  const statusPillClass = pendingCount === 0 ? "mp-h2h-status-pill is-done" : "mp-h2h-status-pill";
+  const statusPillText =
+    roster.length === 1
+      ? "Solo Session"
+      : pendingCount === 0
+      ? `All ${roster.length} Players Finished`
+      : `${roster.length - pendingCount}/${roster.length} Submitted • ${pendingCount} In Progress`;
+
+  const rowsHtml = roster
+    .map((entry, index) => {
+      const rankBadge = index === 0 && entry.submitted ? "🏆 #1" : `#${index + 1}`;
+      const rowClasses = ["mp-lb-row"];
+      if (entry.isSelf) rowClasses.push("is-self");
+      else if (index === 0 && entry.submitted) rowClasses.push("is-leader");
+
+      const scoreMain = entry.submitted ? `${entry.score} / ${entry.total}` : "In Progress";
+      const scoreSub = entry.submitted
+        ? `${entry.percentage}% accuracy`
+        : `Currently on Q${entry.currentIdx + 1}`;
+
+      return `
+        <div class="${rowClasses.join(" ")}">
+          <span class="mp-lb-rank">${rankBadge}</span>
+          <div class="mp-lb-player">
+            <span>${escapeHtml(entry.avatar)}</span>
+            <span>${escapeHtml(entry.name)}</span>
+          </div>
+          <div class="mp-lb-score-box">
+            <div class="mp-lb-score-main">${escapeHtml(scoreMain)}</div>
+            <div class="mp-lb-score-sub">${escapeHtml(scoreSub)}</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  panel.innerHTML = `
+    <div class="mp-h2h-header">
+      <strong>⚔️ Live Room Leaderboard (${roster.length} Player${roster.length > 1 ? "s" : ""})</strong>
+      <span id="mp-h2h-partner-status" class="${statusPillClass}">${escapeHtml(statusPillText)}</span>
+    </div>
+    <div class="mp-leaderboard-list">
+      ${rowsHtml}
+    </div>
+  `;
+}
+
+function copyMultiplayerRoomCode(btnEl) {
+  if (!mpState.roomCode) return;
+  navigator.clipboard.writeText(mpState.roomCode).then(() => {
+    if (!btnEl) return;
+    const orig = btnEl.innerText;
+    btnEl.innerText = "Copied ✓";
+    setTimeout(() => {
+      btnEl.innerText = orig;
+    }, 1500);
+  });
+}
+
+// Detaches multiplayer cleanly without kicking the user out of an active quiz runner
+function detachMultiplayerOnly(reasonText = "Multiplayer detached.") {
+  clearAllMultiplayerTimers();
+  const ch = mpState.channel;
+  mpState.active = false;
+  mpState.role = null;
+  mpState.roomCode = "";
+  mpState.channel = null;
+  mpState.syncLocked = false;
+  mpState.participants = {};
+  mpState.selfSubmitted = false;
+  mpState.selfRecordId = null;
+
+  if (ch) {
+    mpChannelRegistry.delete(ch);
+    try {
+      sb.removeChannel(ch);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  activateMultiplayerRunnerUI(false);
+  const roomBox = document.getElementById("mp-host-room-box");
+  if (roomBox) roomBox.style.display = "none";
+
+  setMpStatusBadge("idle", "● Detached");
+  showStatus("mp-lobby-status-msg", reasonText, "error");
+
+  if (activeQuizInstance && document.getElementById("quiz-active-runner")?.style.display !== "none") {
+    renderActiveQuestion();
+  }
+}
+
+async function terminateAllMultiplayerConnections(reasonText = "Maintenance: All multiplayer connections terminated.") {
+  ++mpSessionEpoch;
+  clearAllMultiplayerTimers();
+
+  if (mpState.channel) {
+    try {
+      mpState.channel.send({
+        type: "broadcast",
+        event: "room_terminated",
+        payload: { reason: reasonText },
+      });
+    } catch {
+      // Ignore send errors
+    }
+  }
+
+  const channelsToRemove = new Set(mpChannelRegistry);
+  if (mpState.channel) channelsToRemove.add(mpState.channel);
+  try {
+    const allSbChannels = sb.getChannels ? sb.getChannels() : [];
+    allSbChannels.forEach((c) => {
+      if (c && typeof c.topic === "string" && c.topic.includes("quizhub-mp-")) {
+        channelsToRemove.add(c);
+      }
+    });
+  } catch {
+    // Ignore channel list errors
+  }
+
+  mpChannelRegistry.clear();
+  for (const c of channelsToRemove) {
+    try {
+      await sb.removeChannel(c);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  detachMultiplayerOnly(reasonText);
+  setMpStatusBadge("idle", "● Ready");
+}
+
+async function leaveMultiplayerSession() {
+  if (mpState.active && mpState.channel) {
+    try {
+      mpState.channel.send({
+        type: "broadcast",
+        event: "player_left",
+        payload: {
+          epoch: mpSessionEpoch,
+          clientId: mpState.clientId,
+          name: mpState.profile.name,
+        },
+      });
+    } catch {
+      // Ignore send error
+    }
+  }
+  detachMultiplayerOnly("Left multiplayer room.");
+  setMpStatusBadge("idle", "● Ready");
+  const h2hPanel = document.getElementById("mp-head-to-head-panel");
+  if (h2hPanel) h2hPanel.style.display = "none";
+  finishAndReturnToLibrary();
 }
