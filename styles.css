@@ -3001,3 +3001,40 @@ td:last-child {
     font-size: 0.86rem;
   }
 }
+
+.auth-role-pillbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  background: var(--surface-alt);
+  border: 1.5px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+}
+
+.auth-role-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+
+.auth-role-pill:hover {
+  color: var(--text-header);
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.auth-role-pill.active {
+  background: var(--accent-mint);
+  color: var(--primary);
+  box-shadow: 0 1px 4px rgba(30, 58, 138, 0.12);
+}

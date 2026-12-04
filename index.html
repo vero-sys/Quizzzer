@@ -1191,7 +1191,7 @@
     </div>
   </div>
 
-  <!-- Modal 9: Multi-User Account Sign In / Create Account Modal -->
+<!-- Modal 9: Multi-User Account Sign In / Create Account Modal -->
   <div id="auth-modal" class="modal-overlay" style="display: none;" data-multi-user-upgraded="1">
     <div class="modal-content" style="max-width: 400px; text-align: left;">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
@@ -1202,7 +1202,8 @@
         Sign in with your email and password to isolate your decks and sync with Supabase.
       </p>
 
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; background: var(--surface-alt); padding: 4px; border-radius: var(--radius-pill); border: 1px solid var(--border-subtle);">
+      <!-- Mode Switcher Pillbox -->
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 14px; background: var(--surface-alt); padding: 4px; border-radius: var(--radius-pill); border: 1px solid var(--border-subtle);">
         <button type="button" id="auth-tab-signin" class="summary-pill active" style="justify-content: center; width: 100%;" onclick="setAuthModalMode('signin')">
           Sign In
         </button>
@@ -1211,7 +1212,17 @@
         </button>
       </div>
 
-      <div class="form-group" style="margin-bottom: 12px;">
+      <!-- Admin Quick-Login Pillbox Toggle -->
+      <div id="auth-admin-toggle-wrap" class="auth-role-pillbox" role="group" aria-label="Account Preset">
+        <button type="button" id="auth-role-standard" class="auth-role-pill active" onclick="toggleAdminSignInPreset(false)">
+          👤 Standard User
+        </button>
+        <button type="button" id="auth-role-admin" class="auth-role-pill" onclick="toggleAdminSignInPreset(true)">
+          🛡️ Admin
+        </button>
+      </div>
+
+      <div id="auth-email-group" class="form-group" style="margin-bottom: 12px;">
         <label for="auth-email" style="font-size: 0.74rem;">Email Address</label>
         <input
           type="email"
@@ -1243,7 +1254,6 @@
       </button>
     </div>
   </div>
-
   <!-- Modal 10: Single Deck Performance Report -->
   <div id="deck-report-modal" class="modal-overlay" onclick="if(event.target === this) closeDeckReportModal()">
     <div class="modal-content report-modal-wide">

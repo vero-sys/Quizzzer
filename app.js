@@ -447,12 +447,38 @@ function upgradeAuthModalToMultiUser() {
   `;
 }
 
+const ADMIN_PRESET_EMAIL = "admin@quizhub.local";
+
+function toggleAdminSignInPreset(isAdmin) {
+  const stdBtn = document.getElementById("auth-role-standard");
+  const admBtn = document.getElementById("auth-role-admin");
+  const emailGroup = document.getElementById("auth-email-group");
+  const emailInput = document.getElementById("auth-email");
+  const passInput = document.getElementById("auth-password");
+
+  if (stdBtn) stdBtn.classList.toggle("active", !isAdmin);
+  if (admBtn) admBtn.classList.toggle("active", !!isAdmin);
+
+  if (isAdmin) {
+    if (emailInput) emailInput.value = ADMIN_PRESET_EMAIL;
+    if (emailGroup) emailGroup.style.display = "none";
+    setTimeout(() => passInput?.focus(), 30);
+  } else {
+    if (emailInput && emailInput.value === ADMIN_PRESET_EMAIL) {
+      emailInput.value = "";
+    }
+    if (emailGroup) emailGroup.style.display = "flex";
+    setTimeout(() => emailInput?.focus(), 30);
+  }
+}
+
 function setAuthModalMode(mode) {
   authModalMode = mode === "signup" ? "signup" : "signin";
   const isSignup = authModalMode === "signup";
 
   const tabSignIn = document.getElementById("auth-tab-signin");
   const tabSignUp = document.getElementById("auth-tab-signup");
+  const adminWrap = document.getElementById("auth-admin-toggle-wrap");
   const heading = document.getElementById("auth-modal-heading");
   const subtext = document.getElementById("auth-modal-subtext");
   const submitBtn = document.getElementById("auth-submit-btn");
@@ -462,6 +488,12 @@ function setAuthModalMode(mode) {
 
   if (tabSignIn) tabSignIn.classList.toggle("active", !isSignup);
   if (tabSignUp) tabSignUp.classList.toggle("active", isSignup);
+  if (adminWrap) adminWrap.style.display = isSignup ? "none" : "inline-flex";
+
+  if (isSignup) {
+    toggleAdminSignInPreset(false);
+  }
+
   if (heading) heading.innerText = isSignup ? "Create New Account" : "Account Sign In";
   if (subtext) {
     subtext.innerText = isSignup
@@ -472,6 +504,27 @@ function setAuthModalMode(mode) {
   if (passInput) passInput.autocomplete = isSignup ? "new-password" : "current-password";
   if (errBox) errBox.style.display = "none";
   if (infoBox) infoBox.style.display = "none";
+}
+
+function openAuthModal(callbackAfterLogin = null) {
+  upgradeAuthModalToMultiUser();
+  setAuthModalMode("signin");
+  toggleAdminSignInPreset(false);
+  pendingAuthCallback = callbackAfterLogin;
+
+  const modal = document.getElementById("auth-modal");
+  const emailInput = document.getElementById("auth-email");
+  const passInput = document.getElementById("auth-password");
+  const errBox = document.getElementById("auth-error-msg");
+  const infoBox = document.getElementById("auth-info-msg");
+
+  if (errBox) errBox.style.display = "none";
+  if (infoBox) infoBox.style.display = "none";
+  if (emailInput) emailInput.value = "";
+  if (passInput) passInput.value = "";
+  if (modal) modal.style.display = "flex";
+
+  setTimeout(() => emailInput?.focus(), 50);
 }
 
 async function switchActiveUserWorkspace(user) {
@@ -530,11 +583,15 @@ function openAuthModal(callbackAfterLogin = null) {
   pendingAuthCallback = callbackAfterLogin;
 
   const modal = document.getElementById("auth-modal");
+  const adminCb = document.getElementById("auth-admin-checkbox");
+  const emailGroup = document.getElementById("auth-email-group");
   const emailInput = document.getElementById("auth-email");
   const passInput = document.getElementById("auth-password");
   const errBox = document.getElementById("auth-error-msg");
   const infoBox = document.getElementById("auth-info-msg");
 
+  if (adminCb) adminCb.checked = false;
+  if (emailGroup) emailGroup.style.display = "flex";
   if (errBox) errBox.style.display = "none";
   if (infoBox) infoBox.style.display = "none";
   if (emailInput) emailInput.value = "";
