@@ -506,27 +506,6 @@ function setAuthModalMode(mode) {
   if (infoBox) infoBox.style.display = "none";
 }
 
-function openAuthModal(callbackAfterLogin = null) {
-  upgradeAuthModalToMultiUser();
-  setAuthModalMode("signin");
-  toggleAdminSignInPreset(false);
-  pendingAuthCallback = callbackAfterLogin;
-
-  const modal = document.getElementById("auth-modal");
-  const emailInput = document.getElementById("auth-email");
-  const passInput = document.getElementById("auth-password");
-  const errBox = document.getElementById("auth-error-msg");
-  const infoBox = document.getElementById("auth-info-msg");
-
-  if (errBox) errBox.style.display = "none";
-  if (infoBox) infoBox.style.display = "none";
-  if (emailInput) emailInput.value = "";
-  if (passInput) passInput.value = "";
-  if (modal) modal.style.display = "flex";
-
-  setTimeout(() => emailInput?.focus(), 50);
-}
-
 async function switchActiveUserWorkspace(user) {
   const nextUserId = user?.id || null;
   const changed = activeStorageUserId !== nextUserId;
@@ -580,18 +559,15 @@ function handleAuthAction() {
 function openAuthModal(callbackAfterLogin = null) {
   upgradeAuthModalToMultiUser();
   setAuthModalMode("signin");
+  toggleAdminSignInPreset(false);
   pendingAuthCallback = callbackAfterLogin;
 
   const modal = document.getElementById("auth-modal");
-  const adminCb = document.getElementById("auth-admin-checkbox");
-  const emailGroup = document.getElementById("auth-email-group");
   const emailInput = document.getElementById("auth-email");
   const passInput = document.getElementById("auth-password");
   const errBox = document.getElementById("auth-error-msg");
   const infoBox = document.getElementById("auth-info-msg");
 
-  if (adminCb) adminCb.checked = false;
-  if (emailGroup) emailGroup.style.display = "flex";
   if (errBox) errBox.style.display = "none";
   if (infoBox) infoBox.style.display = "none";
   if (emailInput) emailInput.value = "";
@@ -4041,7 +4017,7 @@ async function executeDeleteRecord(recordId) {
 
   if (currentUser) {
     try {
-      await sb.from("quiz_records").delete().eq("id", recordId).eq("user_id", currentUser.id);
+      await sb.from("quiz_records").delete().eq("id", toCloudRowId(recordId, currentUser.id)).eq("user_id", currentUser.id);
     } catch (err) {
       console.warn("Failed to delete record from cloud:", err);
     }
@@ -4923,6 +4899,18 @@ function exportQuizDeckToPDF(quizId) {
 /* --------------------------------------------------------------------------
    17. CLOUD SYNCHRONIZATION (SUPABASE PUSH & PULL)
    -------------------------------------------------------------------------- */
+function toCloudRowId(localId, userId) {
+  const prefix = `${userId}__`;
+  const clean = String(localId || "");
+  return clean.startsWith(prefix) ? clean : `${prefix}${clean}`;
+}
+
+function fromCloudRowId(cloudId, userId) {
+  const prefix = `${userId}__`;
+  const raw = String(cloudId || "");
+  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+}
+
 async function pushLocalDataToSupabase() {
   if (!currentUser) {
     openAuthModal(pushLocalDataToSupabase);
@@ -4947,7 +4935,7 @@ async function pushLocalDataToSupabase() {
     }
 
     const decksPayload = rawQuizzes.map((d, idx) => ({
-      id: String(d.id),
+      id: toCloudRowId(d.id, currentUser.id),
       user_id: currentUser.id,
       title: d.title || "Untitled Assessment",
       subject: d.subject || "General",
@@ -4960,7 +4948,7 @@ async function pushLocalDataToSupabase() {
     }));
 
     const recordsPayload = rawRecords.map((r) => ({
-      id: String(r.id),
+      id: toCloudRowId(r.id, currentUser.id),
       user_id: currentUser.id,
       title: r.title || "Untitled Attempt",
       date: r.date || new Date().toISOString().split("T")[0],
@@ -5037,7 +5025,7 @@ async function pullCloudDataToLocalStorage() {
     }
 
     const normalizedDecks = cloudDecks.map((d) => ({
-      id: d.id,
+      id: fromCloudRowId(d.id, currentUser.id),
       title: d.title,
       subject: d.subject,
       deckMode: d.deck_mode === "speed" ? "speed" : "slow",
@@ -5059,7 +5047,7 @@ async function pullCloudDataToLocalStorage() {
         : undefined;
 
       return {
-        id: r.id,
+        id: fromCloudRowId(r.id, currentUser.id),
         title: r.title,
         date: r.date,
         score: r.score,
